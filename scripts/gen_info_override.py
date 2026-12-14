@@ -10,7 +10,7 @@ def main():
     p.add_argument("--out", dest="out", required=True, help="Output override binary plist")
     p.add_argument("--width", type=int, default=584)
     p.add_argument("--height", type=int, default=192)
-    p.add_argument("--fps", type=int, default=30)
+    p.add_argument("--fps", type=int, default=60)
     p.add_argument("--safe-x", type=int, default=0)
     p.add_argument("--safe-y", type=int, default=0)
     p.add_argument("--safe-w", type=int, default=584)

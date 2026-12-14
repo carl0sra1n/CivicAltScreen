@@ -10,7 +10,7 @@ Native dual-screen Apple CarPlay for the **2016 Honda Civic (MY16ADA)** head uni
 - **Stock `/system/bin/jmcs` untouched on disk:** Uses a reversible `mount --bind` wrapper + `LD_PRELOAD` (`libcp_p2.so`).
 - **Dual-screen negotiation (`iOS 27.0.1` tested):**
   - Injects `enabledFeatures: ["altScreen", "viewAreas"]` into `SETUP` (`CSeq: 1`).
-  - Overrides `GET /info` with `displays[0]` at **`800×480@60`** (`175×105 mm` for sharper UI scaling) and `displays[1]` (`584×192@30`, `initialURL: "maps:/car/instrumentcluster/map"`, `viewAreas` + `safeArea` `584×126`), while patching the 3 runtime `hidDevices` UUIDs (`Touch Screen`, `Hard buttons`, `Telephony`) **in-place** so main-screen touch keeps working.
+  - Overrides `GET /info` with `displays[0]` at **`800×480@60`** (`175×105 mm` for sharper UI scaling) and `displays[1]` (`584×192@60`, `initialURL: "maps:/car/instrumentcluster/map"`, `viewAreas` + `safeArea` `584×126`), while patching the 3 runtime `hidDevices` UUIDs (`Touch Screen`, `Hard buttons`, `Telephony`) **in-place** so main-screen touch keeps working.
   - Answers `POST /command` `suggestUI` with `200 OK` (`{}`) instead of `jmcs`'s stock `422`.
   - Intercepts `SETUP` for `type: 111` and redirects it to an `AF_INET6` (`IPV6_V6ONLY = 0`) TCP listener inside the hook.
 - **Live `Type111` AES-CTR decryption & GOP replay:**

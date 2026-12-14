@@ -1,4 +1,4 @@
-# Honda Civic Dual-Screen CarPlay (`Type110` + `Type111` / `altScreen`)
+# CivicAltScreen — Dual-Screen CarPlay (`Type110` + `Type111`)
 
 Native dual-screen Apple CarPlay for the **2016 Honda Civic (MY16ADA)** head unit (Mitsubishi Andromeda / NVIDIA Tegra 3 / ARMv7 / Android 4.2.2 API 17 / stock `jmcs`), projecting **Apple Maps / Google Maps (`Type111`)** onto the OEM instrument cluster (`Display 1`, pages `0x3c`/`0x3d`) while keeping full **CarPlay (`Type110`) + touch** on the 7" center display.
 

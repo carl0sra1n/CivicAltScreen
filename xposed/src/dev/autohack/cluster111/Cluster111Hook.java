@@ -2,16 +2,11 @@ package dev.autohack.cluster111;
 
 import android.app.Application;
 import android.content.Context;
-import android.graphics.Bitmap;
-import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
-import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
-import android.graphics.RectF;
 import android.graphics.Shader;
-import android.graphics.Typeface;
 import android.hardware.display.DisplayManager;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
@@ -20,8 +15,6 @@ import android.net.LocalSocketAddress;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.text.TextPaint;
-import android.text.TextUtils;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.Surface;
@@ -30,6 +23,7 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.AbsoluteLayout;
+import dalvik.system.DexClassLoader;
 import de.robv.android.xposed.IXposedHookZygoteInit;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -55,6 +49,7 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
     private static volatile AbsoluteLayout currentContainer = null;
     private static volatile Context appContext = null;
     private static volatile boolean pollerStarted = false;
+    private static volatile boolean stream111Active = false;
 
     private static void logFile(String msg) {
         Context ctx = appContext;
@@ -110,8 +105,60 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
             });
             registered = true;
             logFile("hooked MainScreenControl");
+            hookSuppressTrackPopup(loader);
         } catch (Throwable t) {
             logFile("hook ERR: " + t);
+        }
+    }
+
+    private static boolean isNavPageVisible() {
+        AbsoluteLayout c = currentContainer;
+        return c != null && c.isShown();
+    }
+
+    private static void hookSuppressTrackPopup(ClassLoader loader) {
+        try {
+            Class<?> fbData = loader.loadClass("com.mitsubishielectric.ada.appservice.externaldisplay.StrgFeedbackData");
+            Class<?> i2d = loader.loadClass(DISPLAY_PACKAGE + ".interfaces.Interface2Display");
+            Method m = i2d.getDeclaredMethod("requestStrgSwEventFb", fbData);
+            XposedBridge.hookMethod(m, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (stream111Active && isNavPageVisible()) {
+                        param.setResult(Boolean.FALSE);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> acm = loader.loadClass(DISPLAY_PACKAGE + ".contents.audio.AudioContentsManager");
+            Method m = acm.getDeclaredMethod("requestStrgSwEventFb");
+            XposedBridge.hookMethod(m, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (stream111Active && isNavPageVisible()) {
+                        param.setResult(Boolean.FALSE);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+        String[] audioClasses = {
+                DISPLAY_PACKAGE + ".contents.audio.ContentsAudio",
+                DISPLAY_PACKAGE + ".contents.audio.ContentsAudioCarAuto"
+        };
+        for (String clsName : audioClasses) {
+            try {
+                Class<?> cls = loader.loadClass(clsName);
+                Method m = cls.getDeclaredMethod("createAudioCurrentTrack", int.class, boolean.class, boolean.class);
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (stream111Active && isNavPageVisible()) {
+                            param.setResult(null);
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -255,6 +302,7 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                 final MediaCodec codec = MediaCodec.createDecoderByType("video/avc");
                 codec.configure(fmt, surface, null, 0);
                 codec.start();
+                stream111Active = true;
                 logFile("MediaCodec started on Display 1 (584x192)");
 
                 ByteBuffer[] inBufs = codec.getInputBuffers();
@@ -310,6 +358,7 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
             } catch (Throwable t) {
                 logFile("poller: " + t.getClass().getSimpleName() + ": " + t.getMessage());
             } finally {
+                stream111Active = false;
                 visLoop[0] = false;
                 NowPlayingTracker.setOverlayView(null);
                 try { if (sock != null) sock.close(); } catch (Throwable ignored) {}
@@ -377,53 +426,54 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
         }
     }
 
+    public interface IOverlayRenderer {
+        void draw(Canvas canvas, View host, int w, int h);
+    }
+
     private static final class GradientOverlayView extends View {
-        private static final int MARGIN_X = 52;
-        private static final int ART_SIZE = 60;
+        private static final String UI_JAR_PATH = "/data/local/tmp/cluster_ui.jar";
+        private static final String UI_CLASS = "dev.autohack.cluster111.OverlayRenderer";
         private final Paint topPaint = new Paint();
         private final Paint botPaint = new Paint();
-        private final Paint botMediaPaint = new Paint();
-        private final Paint trackBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint trackFgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint artPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-        private final Paint artBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint artPlaceholderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final TextPaint titlePaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
-        private final TextPaint artistPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
-        private final TextPaint timePaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
-        private final RectF artRect = new RectF();
-        private final Matrix artMatrix = new Matrix();
         private final int fadeH = 26;
-        private final int fadeMediaH = 76;
-        private Bitmap lastArtBmp = null;
-        private BitmapShader lastArtShader = null;
-        private String lastArtistText = "";
-        private long artistAnimStartMs = 0L;
+        private IOverlayRenderer dynamicRenderer = null;
+        private long lastJarMtime = -1L;
+        private long lastJarCheckMs = 0L;
 
         GradientOverlayView(Context ctx) {
             super(ctx);
-            trackBgPaint.setColor(0xFF1C2D3C);
-            trackBgPaint.setStrokeWidth(2f);
-            trackFgPaint.setColor(0xFF00B8FF);
-            trackFgPaint.setStrokeWidth(2f);
+            maybeReloadRenderer();
+        }
 
-            artBorderPaint.setStyle(Paint.Style.STROKE);
-            artBorderPaint.setStrokeWidth(1f);
-            artBorderPaint.setColor(0xFF235F82);
-
-            artPlaceholderPaint.setColor(0xFF0B1622);
-
-            titlePaint.setColor(0xFFF4F8FC);
-            titlePaint.setTextSize(18.5f);
-            titlePaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-
-            artistPaint.setColor(0xFF8CA8BE);
-            artistPaint.setTextSize(14.5f);
-            artistPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
-
-            timePaint.setColor(0xFF8CA8BE);
-            timePaint.setTextSize(13.5f);
-            timePaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
+        private void maybeReloadRenderer() {
+            long now = SystemClock.uptimeMillis();
+            if (now - lastJarCheckMs < 1000L) return;
+            lastJarCheckMs = now;
+            File jar = new File(UI_JAR_PATH);
+            if (!jar.exists()) return;
+            long mt = jar.lastModified();
+            if (mt == lastJarMtime) return;
+            lastJarMtime = mt;
+            try {
+                Context ctx = appContext != null ? appContext : getContext();
+                File optDir = ctx.getDir("cluster_ui_opt", Context.MODE_PRIVATE);
+                File[] old = optDir.listFiles();
+                if (old != null) {
+                    for (File f : old) {
+                        f.delete();
+                    }
+                }
+                DexClassLoader dcl = new DexClassLoader(
+                        UI_JAR_PATH, optDir.getAbsolutePath(), null, Cluster111Hook.class.getClassLoader());
+                Class<?> cls = dcl.loadClass(UI_CLASS);
+                Object inst = cls.newInstance();
+                if (inst instanceof IOverlayRenderer) {
+                    dynamicRenderer = (IOverlayRenderer) inst;
+                    logFile("loaded hot UI renderer mtime=" + mt);
+                }
+            } catch (Throwable t) {
+                logFile("hot UI load ERR: " + t);
+            }
         }
 
         @Override
@@ -431,109 +481,24 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
             super.onSizeChanged(w, h, oldw, oldh);
             topPaint.setShader(new LinearGradient(0, 0, 0, fadeH, 0xFF000000, 0x00000000, Shader.TileMode.CLAMP));
             botPaint.setShader(new LinearGradient(0, h - fadeH, 0, h, 0x00000000, 0xFF000000, Shader.TileMode.CLAMP));
-            botMediaPaint.setShader(new LinearGradient(0, h - fadeMediaH - 18, 0, h - 22,
-                    0x00000000, 0xF2000000, Shader.TileMode.CLAMP));
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
             int w = getWidth();
             int h = getHeight();
+            maybeReloadRenderer();
+            IOverlayRenderer r = dynamicRenderer;
+            if (r != null) {
+                try {
+                    r.draw(canvas, this, w, h);
+                    return;
+                } catch (Throwable t) {
+                    logFile("hot UI draw ERR: " + t);
+                }
+            }
             canvas.drawRect(0, 0, w, fadeH, topPaint);
-
-            NowPlayingTracker.State np = NowPlayingTracker.snapshot();
-            if (np.title == null || np.title.isEmpty()) {
-                canvas.drawRect(0, h - fadeH, w, h, botPaint);
-                return;
-            }
-
-            canvas.drawRect(0, h - fadeMediaH - 18, w, h, botMediaPaint);
-
-            int ax = MARGIN_X;
-            int ay = h - ART_SIZE - 3;
-            artRect.set(ax, ay, ax + ART_SIZE, ay + ART_SIZE);
-
-            if (np.artwork != null && !np.artwork.isRecycled()) {
-                if (np.artwork != lastArtBmp) {
-                    lastArtBmp = np.artwork;
-                    lastArtShader = new BitmapShader(np.artwork, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
-                }
-                artMatrix.reset();
-                float sx = (float) ART_SIZE / np.artwork.getWidth();
-                float sy = (float) ART_SIZE / np.artwork.getHeight();
-                artMatrix.setScale(sx, sy);
-                artMatrix.postTranslate(ax, ay);
-                lastArtShader.setLocalMatrix(artMatrix);
-                artPaint.setShader(lastArtShader);
-                canvas.drawRoundRect(artRect, 6f, 6f, artPaint);
-            } else {
-                canvas.drawRoundRect(artRect, 6f, 6f, artPlaceholderPaint);
-            }
-            canvas.drawRoundRect(artRect, 6f, 6f, artBorderPaint);
-
-            float tx = ax + ART_SIZE + 14;
-            float rightEdge = w - MARGIN_X;
-            float barY = ay + 5f;
-            canvas.drawLine(tx, barY, rightEdge, barY, trackBgPaint);
-            float frac = (np.durationSec > 0)
-                    ? Math.max(0f, Math.min(1f, (float) np.positionSec / np.durationSec))
-                    : (np.playing ? 0.35f : 0f);
-            if (frac > 0f) {
-                canvas.drawLine(tx, barY, tx + (rightEdge - tx) * frac, barY, trackFgPaint);
-            }
-
-            float availW = Math.max(40f, rightEdge - tx);
-            CharSequence titleEll = TextUtils.ellipsize(np.title, titlePaint, availW, TextUtils.TruncateAt.END);
-            canvas.drawText(titleEll, 0, titleEll.length(), tx, ay + 30f, titlePaint);
-
-            String timeStr = formatTime(np.positionSec, np.durationSec);
-            float timeW = timeStr.isEmpty() ? 0f : timePaint.measureText(timeStr) + 10f;
-            if (!timeStr.isEmpty()) {
-                canvas.drawText(timeStr, rightEdge - timePaint.measureText(timeStr), ay + 53f, timePaint);
-            }
-            if (np.artist != null && !np.artist.isEmpty()) {
-                float availArtistW = Math.max(30f, availW - timeW);
-                float artistW = artistPaint.measureText(np.artist);
-                if (artistW <= availArtistW) {
-                    canvas.drawText(np.artist, tx, ay + 53f, artistPaint);
-                } else {
-                    if (!np.artist.equals(lastArtistText)) {
-                        lastArtistText = np.artist;
-                        artistAnimStartMs = SystemClock.uptimeMillis();
-                    }
-                    float overflow = artistW - availArtistW;
-                    long pauseMs = 1400L;
-                    long scrollMs = (long) Math.max(1200f, (overflow / 28f) * 1000f);
-                    long halfCycle = pauseMs + scrollMs;
-                    long elapsed = (SystemClock.uptimeMillis() - artistAnimStartMs) % (halfCycle * 2L);
-                    float t;
-                    if (elapsed < pauseMs) {
-                        t = 0f;
-                    } else if (elapsed < halfCycle) {
-                        float u = (float) (elapsed - pauseMs) / scrollMs;
-                        t = 0.5f - 0.5f * (float) Math.cos(Math.PI * u);
-                    } else if (elapsed < halfCycle + pauseMs) {
-                        t = 1f;
-                    } else {
-                        float u = (float) (elapsed - halfCycle - pauseMs) / scrollMs;
-                        t = 0.5f + 0.5f * (float) Math.cos(Math.PI * u);
-                    }
-                    float offsetX = overflow * t;
-                    canvas.save();
-                    canvas.clipRect(tx, ay + 35f, tx + availArtistW, ay + 62f);
-                    canvas.drawText(np.artist, tx - offsetX, ay + 53f, artistPaint);
-                    canvas.restore();
-                    postInvalidateDelayed(33L);
-                }
-            }
-        }
-
-        private static String formatTime(int pos, int dur) {
-            if (dur <= 0 && pos <= 0) return "";
-            if (dur > 0) {
-                return String.format("%d:%02d / %d:%02d", pos / 60, pos % 60, dur / 60, dur % 60);
-            }
-            return String.format("%d:%02d", pos / 60, pos % 60);
+            canvas.drawRect(0, h - fadeH, w, h, botPaint);
         }
     }
 }

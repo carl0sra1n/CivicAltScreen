@@ -15,7 +15,7 @@ def main():
     p.add_argument("--safe-y", type=int, default=18)
     p.add_argument("--safe-w", type=int, default=504)
     p.add_argument("--safe-h", type=int, default=146)
-    p.add_argument("--main-fps", type=int, default=None, help="Optional override for main display maxFPS")
+    p.add_argument("--main-fps", type=int, default=60, help="Main display maxFPS (default: 60)")
     args = p.parse_args()
 
     with open(args.inp, "rb") as f:

@@ -1,0 +1,13 @@
+build/
+*.so
+*.apk
+*.idsig
+*.bin
+*.raw
+*.h264
+*.png
+*.jpg
+*.log
+*.keystore
+.DS_Store
+__pycache__/

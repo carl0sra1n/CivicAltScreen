@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="cn.autohack.coolui" android:versionCode="2" android:versionName="1.1">
+    <uses-sdk android:minSdkVersion="17" android:targetSdkVersion="17" />
+    <application android:label="Cluster S111" android:allowBackup="false">
+        <meta-data android:name="xposedmodule" android:value="true" />
+        <meta-data android:name="xposedminversion" android:value="58" />
+        <meta-data android:name="xposeddescription"
+            android:value="CarPlay Type111 altScreen en Display 1 (0x3c/0x3d)" />
+    </application>
+</manifest>

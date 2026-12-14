@@ -11,18 +11,25 @@ def main():
     p.add_argument("--width", type=int, default=584)
     p.add_argument("--height", type=int, default=192)
     p.add_argument("--fps", type=int, default=30)
-    p.add_argument("--safe-x", type=int, default=40)
-    p.add_argument("--safe-y", type=int, default=18)
-    p.add_argument("--safe-w", type=int, default=504)
-    p.add_argument("--safe-h", type=int, default=146)
+    p.add_argument("--safe-x", type=int, default=0)
+    p.add_argument("--safe-y", type=int, default=0)
+    p.add_argument("--safe-w", type=int, default=584)
+    p.add_argument("--safe-h", type=int, default=126)
     p.add_argument("--main-fps", type=int, default=60, help="Main display maxFPS (default: 60)")
+    p.add_argument("--main-w-mm", type=int, default=175, help="Main display widthPhysical mm (default: 175)")
+    p.add_argument("--main-h-mm", type=int, default=105, help="Main display heightPhysical mm (default: 105)")
     args = p.parse_args()
 
     with open(args.inp, "rb") as f:
         d = plistlib.load(f)
 
-    if args.main_fps is not None and d.get("displays"):
-        d["displays"][0]["maxFPS"] = args.main_fps
+    if d.get("displays"):
+        if args.main_fps is not None:
+            d["displays"][0]["maxFPS"] = args.main_fps
+        if args.main_w_mm is not None:
+            d["displays"][0]["widthPhysical"] = args.main_w_mm
+        if args.main_h_mm is not None:
+            d["displays"][0]["heightPhysical"] = args.main_h_mm
 
     # Keep fixed UUID 0b60dd42-8596-4d5d-bf4f-42feeef1ea4e so hook.c recognizes SETUP 111
     d["displays"].append({

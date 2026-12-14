@@ -44,6 +44,7 @@ typedef int (*fn_aes_upd_t)(void *ctx, const uint8_t *in, size_t len, uint8_t *o
 
 static uintptr_t g_jmcs_base = 0;
 static uint8_t g_orig_derive_bytes[8];
+static int g_orig_saved = 0;
 static int g_derive_hooked = 0;
 static volatile uint64_t g_s111_stream_id = 0;
 static volatile int g_s111_id_ready = 0;
@@ -57,8 +58,12 @@ static int g_mc_fd = -1;
 static int g_viewer_started = 0;
 static uint8_t g_sps_pps[512];
 static size_t g_sps_pps_len = 0;
-static uint8_t g_last_idr[131072];
-static size_t g_last_idr_len = 0;
+#define GOP_BUF_SIZE (512 * 1024)
+static uint8_t g_gop_buf[GOP_BUF_SIZE];
+static size_t g_gop_len = 0;
+static uint32_t g_gop_offsets[512];
+static uint32_t g_gop_sizes[512];
+static int g_gop_count = 0;
 
 static const uint8_t kEmptyDictBplist[42] = {
     0x62,0x70,0x6c,0x69,0x73,0x74,0x30,0x30,0xd0,0x08,0x00,0x00,0x00,0x00,0x00,0x00,
@@ -211,7 +216,10 @@ static void install_derive_hook(void) {
         return;
     }
     uint8_t *target = (uint8_t *)addr;
-    memcpy(g_orig_derive_bytes, target, 8);
+    if (!g_orig_saved) {
+        memcpy(g_orig_derive_bytes, target, 8);
+        g_orig_saved = 1;
+    }
     /* Thumb-2: ldr.w pc, [pc, #0] -> 0xf8df 0xf000 (little-endian: df f8 00 f0) */
     target[0] = 0xdf;
     target[1] = 0xf8;
@@ -274,6 +282,34 @@ static void mc_send_packet(uint8_t flags, const uint8_t *data, size_t len) {
     pthread_mutex_unlock(&g_viewer_lock);
 }
 
+static void gop_append_nalu(const uint8_t *nalu_with_sc, size_t len, int is_idr) {
+    pthread_mutex_lock(&g_viewer_lock);
+    if (is_idr) {
+        g_gop_len = 0;
+        g_gop_count = 0;
+    }
+    if (g_gop_count < 512 && g_gop_len + len <= GOP_BUF_SIZE) {
+        g_gop_offsets[g_gop_count] = (uint32_t)g_gop_len;
+        g_gop_sizes[g_gop_count] = (uint32_t)len;
+        memcpy(g_gop_buf + g_gop_len, nalu_with_sc, len);
+        g_gop_len += len;
+        g_gop_count++;
+    }
+    pthread_mutex_unlock(&g_viewer_lock);
+}
+
+static void mc_send_gop_locked(int fd) {
+    for (int i = 0; i < g_gop_count; i++) {
+        uint32_t off = g_gop_offsets[i];
+        uint32_t sz = g_gop_sizes[i];
+        uint8_t hdr[5] = {
+            (uint8_t)(sz >> 24), (uint8_t)(sz >> 16),
+            (uint8_t)(sz >> 8), (uint8_t)sz, 0
+        };
+        if (send_all(fd, hdr, 5) < 0 || send_all(fd, g_gop_buf + off, sz) < 0) break;
+    }
+}
+
 static void *mc_thread(void *arg) {
     (void)arg;
     int s = socket(AF_INET6, SOCK_STREAM, 0);
@@ -309,14 +345,7 @@ static void *mc_thread(void *arg) {
             send_all(g_mc_fd, hdr, 5);
             send_all(g_mc_fd, g_sps_pps, g_sps_pps_len);
         }
-        if (g_last_idr_len > 0) {
-            uint8_t hdr[5] = {
-                (uint8_t)(g_last_idr_len >> 24), (uint8_t)(g_last_idr_len >> 16),
-                (uint8_t)(g_last_idr_len >> 8), (uint8_t)g_last_idr_len, 0
-            };
-            send_all(g_mc_fd, hdr, 5);
-            send_all(g_mc_fd, g_last_idr, g_last_idr_len);
-        }
+        if (g_gop_count > 0) mc_send_gop_locked(g_mc_fd);
         pthread_mutex_unlock(&g_viewer_lock);
         log_str("[cp_p2] mc_viewer connected!\n");
     }
@@ -356,14 +385,7 @@ static void *mc_unix_thread(void *arg) {
             send_all(g_mc_fd, hdr, 5);
             send_all(g_mc_fd, g_sps_pps, g_sps_pps_len);
         }
-        if (g_last_idr_len > 0) {
-            uint8_t hdr[5] = {
-                (uint8_t)(g_last_idr_len >> 24), (uint8_t)(g_last_idr_len >> 16),
-                (uint8_t)(g_last_idr_len >> 8), (uint8_t)g_last_idr_len, 0
-            };
-            send_all(g_mc_fd, hdr, 5);
-            send_all(g_mc_fd, g_last_idr, g_last_idr_len);
-        }
+        if (g_gop_count > 0) mc_send_gop_locked(g_mc_fd);
         pthread_mutex_unlock(&g_viewer_lock);
         log_str("[cp_p2] mc_unix connected!\n");
     }
@@ -400,8 +422,8 @@ static void *viewer_thread(void *arg) {
         if (g_sps_pps_len > 0) {
             real_send(g_viewer_fd, g_sps_pps, g_sps_pps_len, MSG_NOSIGNAL);
         }
-        if (g_last_idr_len > 0) {
-            real_send(g_viewer_fd, g_last_idr, g_last_idr_len, MSG_NOSIGNAL);
+        if (g_gop_len > 0) {
+            real_send(g_viewer_fd, g_gop_buf, g_gop_len, MSG_NOSIGNAL);
         }
         pthread_mutex_unlock(&g_viewer_lock);
         log_str("[cp_p2] viewer connected!\n");
@@ -483,20 +505,15 @@ static void write_annexb_frame(int out_fd, const uint8_t *data, size_t len, size
             static uint8_t pkt[131072];
             memcpy(pkt, sc, 4);
             memcpy(pkt + 4, data + pos, nlen);
+            gop_append_nalu(pkt, 4 + nlen, (data[pos] & 0x1f) == 5);
             mc_send_packet(0, pkt, 4 + nlen);
-        }
-        if ((data[pos] & 0x1f) == 5 && 4 + nlen <= sizeof(g_last_idr)) {
-            pthread_mutex_lock(&g_viewer_lock);
-            memcpy(g_last_idr, sc, 4);
-            memcpy(g_last_idr + 4, data + pos, nlen);
-            g_last_idr_len = 4 + nlen;
-            pthread_mutex_unlock(&g_viewer_lock);
         }
         pos += nlen;
     }
 }
 
 static int g_stream111_gen = 0;
+static int g_active_ctrl_fd = -1;
 
 static void *stream111_client_thread(void *arg) {
     int c = (int)(intptr_t)arg;
@@ -565,7 +582,8 @@ static void *stream111_client_thread(void *arg) {
         if (g_mc_fd >= 0) { real_close(g_mc_fd); g_mc_fd = -1; }
         if (g_viewer_fd >= 0) { real_close(g_viewer_fd); g_viewer_fd = -1; }
         g_sps_pps_len = 0;
-        g_last_idr_len = 0;
+        g_gop_len = 0;
+        g_gop_count = 0;
     }
     pthread_mutex_unlock(&g_viewer_lock);
     log_str("[cp_p2] stream111 client disconnected\n");
@@ -725,6 +743,7 @@ static void handle_rx(int sockfd, const char *tag, const uint8_t *p, size_t r) {
             g_expect_setup1_resp[sockfd] = 1;
             pthread_mutex_unlock(&g_lock);
         } else if (g_allow_dual[sockfd] && mem_find(p, r, "0b60dd42-8596-4d5d-bf4f-42feeef1ea4e")) {
+            g_active_ctrl_fd = sockfd;
             ensure_stream111_listener();
             for (size_t i = 0; i + 8 <= r; i++) {
                 if (memcmp(p + i, "bplist00", 8) == 0) {
@@ -918,13 +937,15 @@ int close(int fd) {
         g_expect_suggestui_resp[fd] = 0;
         g_allow_dual[fd] = 0;
         pthread_mutex_unlock(&g_lock);
-        if (was_tracked) {
+        if (was_tracked && fd == g_active_ctrl_fd) {
+            g_active_ctrl_fd = -1;
             g_stream111_gen++;
             pthread_mutex_lock(&g_viewer_lock);
             if (g_mc_fd >= 0) { real_close(g_mc_fd); g_mc_fd = -1; }
             if (g_viewer_fd >= 0) { real_close(g_viewer_fd); g_viewer_fd = -1; }
             g_sps_pps_len = 0;
-            g_last_idr_len = 0;
+            g_gop_len = 0;
+            g_gop_count = 0;
             pthread_mutex_unlock(&g_viewer_lock);
             log_str("[cp_p2] control socket closed -> reset stream111\n");
         }

@@ -10,11 +10,17 @@ Native dual-screen Apple CarPlay for the **2016 Honda Civic (MY16ADA)** head uni
 - **Stock `/system/bin/jmcs` untouched on disk:** Uses a reversible `mount --bind` wrapper + `LD_PRELOAD` (`libcp_p2.so`).
 - **Dual-screen negotiation (`iOS 27.0.1` tested):**
   - Injects `enabledFeatures: ["altScreen", "viewAreas"]` into `SETUP` (`CSeq: 1`).
-  - Overrides `GET /info` with `displays[1]` (`584×192`, `initialURL: "maps:/car/instrumentcluster/map"`, `viewAreas` + `safeArea`), while patching the 3 runtime `hidDevices` UUIDs (`Touch Screen`, `Hard buttons`, `Telephony`) **in-place** so main-screen touch keeps working.
+  - Overrides `GET /info` with `displays[0]` at **`800×480@60`** (`175×105 mm` for sharper UI scaling) and `displays[1]` (`584×192@30`, `initialURL: "maps:/car/instrumentcluster/map"`, `viewAreas` + `safeArea` `584×126`), while patching the 3 runtime `hidDevices` UUIDs (`Touch Screen`, `Hard buttons`, `Telephony`) **in-place** so main-screen touch keeps working.
   - Answers `POST /command` `suggestUI` with `200 OK` (`{}`) instead of `jmcs`'s stock `422`.
   - Intercepts `SETUP` for `type: 111` and redirects it to an `AF_INET6` (`IPV6_V6ONLY = 0`) TCP listener inside the hook.
-- **Live `Type111` AES-CTR decryption:** Inline-hooks `AirPlay_DeriveAESKeySHA512ForScreen` (via runtime ASLR base from `/proc/self/maps`) to capture the AirPlay `master key`, then calls `jmcs`'s own `AirPlay_DeriveAESKeySHA512ForScreen`, `AES_CTR_Init`, and `AES_CTR_Update` to decrypt `Type111` frames in real time.
-- **Concurrent Tegra 3 `MediaCodec` on `Display 1`:** Streams `[u32 len][u8 is_config][Annex-B NALU]` over an abstract Unix domain socket (`@cp_s111`, no `INTERNET` permission needed) to an Xposed hook in `externaldisplay` (`SurfaceView` at `584×192, y=20` + `Display 1` top/bottom black fade overlay).
+- **Live `Type111` AES-CTR decryption & GOP replay:**
+  - Inline-hooks `AirPlay_DeriveAESKeySHA512ForScreen` (via runtime ASLR base from `/proc/self/maps`, guarded by `g_orig_saved` across reconnects) to capture the AirPlay `master key`, then calls `jmcs`'s own `AirPlay_DeriveAESKeySHA512ForScreen`, `AES_CTR_Init`, and `AES_CTR_Update` to decrypt `Type111` frames in real time.
+  - Maintains a `512 KB` GOP replay buffer (`g_gop_buf`) and clean control-fd teardown (`g_active_ctrl_fd`) so reconnecting or switching cluster pages never stalls on a missing keyframe.
+- **Concurrent Tegra 3 `MediaCodec` on `Display 1`:**
+  - Streams `[u32 len][u8 is_config][Annex-B NALU]` over an abstract Unix domain socket (`@cp_s111`, no `INTERNET` permission needed) to an Xposed hook in `externaldisplay` (`SurfaceView` at `584×192, y=20` inside a persistent `TYPE_SYSTEM_OVERLAY` window with a dedicated `Cluster111Drain` thread, sliding offscreen at `x=-2000` when switching away from `0x3c`/`0x3d` so `Surface` and decoder colors never corrupt).
+- **OEM-integrated Now Playing + Artwork (`NowPlayingTracker.java`):**
+  - Hooks `externaldisplay` (`ContentsManager` + `InterfaceAudio.getArtWork`) and `avapservice` (`AudioSourceControl.doTrackChanged`, `onPlayStatus`, `onPositionUpdate`) to render an OEM-styled Now Playing bar over the bottom black fade (`60×60` rounded album artwork, `2 px` Honda cyan `#00B8FF` progress hairline, bold track title, `m:ss / m:ss` converted from `avapservice` milliseconds, and cosine ease-in-out ping-pong marquee scroll for long artist names).
+  - `displays[1]` `safeArea` (`584×126`) keeps Apple Maps / Google Maps labels and turn banners above the Now Playing area.
 - **Clean disconnect/reconnect & dongle bypass:**
   - Unplugging the iPhone tears down `@cp_s111` and removes the cluster overlay, restoring the OEM compass immediately; plugging back in resumes automatically.
   - Wireless CarPlay dongles that lack `updateSessionRequest` (e.g. `AutoLink-5B28`) automatically bypass the 2-screen override so they continue working in 1-screen stock mode.
@@ -52,13 +58,16 @@ Native dual-screen Apple CarPlay for the **2016 Honda Civic (MY16ADA)** head uni
 │   ├── AndroidManifest.xml          # Package cn.autohack.coolui (loaded by Honda Hack)
 │   ├── assets/xposed_init
 │   ├── api/                         # XposedBridge API stubs
-│   ├── src/dev/autohack/cluster111/Cluster111Hook.java
+│   ├── src/dev/autohack/cluster111/
+│   │   ├── Cluster111Hook.java      # Persistent Display 1 MediaCodec + OEM overlay UI
+│   │   └── NowPlayingTracker.java   # CarPlay metadata, timing (ms->s), & artwork hooks
 │   └── build.sh                     # Compiles & signs build/coolui-s111.apk
 └── scripts/
     ├── gen_info_override.py         # Generates cp_info_override.bin from captured /info
     ├── jmcs_wrapper.sh              # Wrapper script bind-mounted over /system/bin/jmcs
     ├── deploy.sh                    # Builds, pushes via HTTP/wget, installs APK, mounts hook
     ├── enable_jmcs_hook.sh          # Re-mounts jmcs wrapper after a reboot
+    ├── install_boot_persistence.sh  # Persists jmcs bind-mount via install-recovery2.sh
     └── restore_stock.sh             # Unmounts jmcs wrapper and restarts stock jmcs
 ```
 
@@ -116,7 +125,8 @@ Logs on the HU:
 ---
 
 ## Reversibility & Safety
-- The `/system/bin/jmcs` hook uses an in-memory `mount --bind`, so **rebooting the HU automatically reverts `jmcs` to stock**.
+- By default, the `/system/bin/jmcs` hook uses an in-memory `mount --bind`, so **rebooting the HU automatically reverts `jmcs` to stock**.
+- *(Optional)* To make the `jmcs` bind-mount survive reboots without modifying `/system/bin/jmcs` on disk, run `./scripts/install_boot_persistence.sh` (backs up `/system/etc/install-recovery2.sh` and adds the idempotent bind-mount at boot). Remove `/data/local/tmp/jmcs_p2_wrapper.sh` at any time to revert to stock on next boot.
 - To revert `jmcs` immediately without rebooting:
   ```sh
   HU_ADDR=<HU_IP>:5555 ./scripts/restore_stock.sh

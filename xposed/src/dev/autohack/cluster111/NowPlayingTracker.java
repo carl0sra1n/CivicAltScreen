@@ -1,0 +1,294 @@
+package dev.autohack.cluster111;
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.graphics.Bitmap;
+import android.os.Message;
+import android.view.View;
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.HashMap;
+
+/**
+ * Collects Now Playing metadata (title, artist, duration, position, artwork)
+ * from externaldisplay and avapservice for the OEM-integrated cluster overlay.
+ */
+public final class NowPlayingTracker {
+    private static final String AV_PACKAGE = "com.mitsubishielectric.ada.appservice.avapservice";
+    private static final String DISPLAY_PACKAGE = "com.mitsubishielectric.ada.app.externaldisplay";
+    private static final String CONTENTS_MANAGER = DISPLAY_PACKAGE + ".contents.ContentsManager";
+    private static final String INTERFACE_AUDIO = DISPLAY_PACKAGE + ".interfaces.InterfaceAudio";
+    private static final String ACTION_ARTIST = "dev.autohack.cluster111.ARTIST";
+    private static final String ACTION_PLAYBACK = "dev.autohack.cluster111.PLAYBACK";
+    private static final int CARPLAY_SOURCE = 0x2c;
+
+    public static final class State {
+        public final String title;
+        public final String artist;
+        public final int positionSec;
+        public final int durationSec;
+        public final boolean playing;
+        public final Bitmap artwork;
+
+        State(String title, String artist, int positionSec, int durationSec, boolean playing, Bitmap artwork) {
+            this.title = title;
+            this.artist = artist;
+            this.positionSec = positionSec;
+            this.durationSec = durationSec;
+            this.playing = playing;
+            this.artwork = artwork;
+        }
+    }
+
+    private static volatile String title = "";
+    private static volatile String artist = "";
+    private static volatile int positionSec = 0;
+    private static volatile int durationSec = 0;
+    private static volatile boolean carPlayTimingActive = false;
+    private static volatile boolean playing = false;
+    private static volatile Bitmap artwork = null;
+    private static volatile View overlayView = null;
+    private static volatile ClassLoader displayLoader = null;
+    private static boolean displayInstalled = false;
+    private static boolean avInstalled = false;
+
+    private NowPlayingTracker() {}
+
+    public static void setOverlayView(View v) {
+        overlayView = v;
+    }
+
+    public static State snapshot() {
+        return new State(title, artist, positionSec, durationSec, playing, artwork);
+    }
+
+    private static void notifyOverlay() {
+        View v = overlayView;
+        if (v != null) {
+            v.postInvalidate();
+        }
+    }
+
+    public static synchronized void installDisplayHooks(final Context context, final ClassLoader loader) {
+        if (displayInstalled) return;
+        displayInstalled = true;
+        displayLoader = loader;
+
+        Context target = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        try {
+            IntentFilter filter = new IntentFilter(ACTION_ARTIST);
+            filter.addAction(ACTION_PLAYBACK);
+            target.registerReceiver(new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent intent) {
+                    if (intent == null) return;
+                    if (ACTION_PLAYBACK.equals(intent.getAction())) {
+                        if (intent.hasExtra("status")) {
+                            int st = intent.getIntExtra("status", -1);
+                            playing = (st == 1 || st == 2);
+                        }
+                        if (intent.hasExtra("position")) {
+                            carPlayTimingActive = true;
+                            positionSec = Math.max(0, intent.getIntExtra("position", 0) / 1000);
+                        }
+                        notifyOverlay();
+                    } else if (ACTION_ARTIST.equals(intent.getAction())) {
+                        String t = intent.getStringExtra("title");
+                        String a = intent.getStringExtra("artist");
+                        int d = intent.getIntExtra("duration", 0);
+                        if (t != null && !t.trim().isEmpty()) {
+                            title = t.trim();
+                        }
+                        if (a != null) {
+                            artist = a.trim();
+                        }
+                        if (d > 0) {
+                            carPlayTimingActive = true;
+                            durationSec = d / 1000;
+                        }
+                        fetchArtworkAsync(CARPLAY_SOURCE);
+                        notifyOverlay();
+                    }
+                }
+            }, filter);
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> cm = loader.loadClass(CONTENTS_MANAGER);
+            Method onDisplayData = cm.getDeclaredMethod("callOnDisplayDataEvent", Message.class);
+            onDisplayData.setAccessible(true);
+            XposedBridge.hookMethod(onDisplayData, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Message msg = (Message) param.args[0];
+                    if (msg != null && msg.obj != null) {
+                        handleDisplayDataInfo(msg.obj);
+                    }
+                }
+            });
+
+            Method onPlayTime = cm.getDeclaredMethod("callOnCurrentPlayTimeEvent", Message.class);
+            onPlayTime.setAccessible(true);
+            XposedBridge.hookMethod(onPlayTime, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Message msg = (Message) param.args[0];
+                    if (msg != null && msg.arg1 >= 0 && !carPlayTimingActive) {
+                        positionSec = msg.arg1;
+                        notifyOverlay();
+                    }
+                }
+            });
+
+            Method onAudioStatus = cm.getDeclaredMethod("callAudioStatusEvent", Message.class);
+            XposedBridge.hookMethod(onAudioStatus, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Message msg = (Message) param.args[0];
+                    if (msg != null && msg.obj != null) {
+                        int src = invokeInt(msg.obj, "getType", -1);
+                        int st = invokeInt(msg.obj, "getStatus", -1);
+                        if (st >= 0) {
+                            playing = (st == 1 || st == 2);
+                        }
+                        if (src >= 0) {
+                            fetchArtworkAsync(src);
+                        }
+                        notifyOverlay();
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    public static synchronized void installAvHooks(ClassLoader loader) {
+        if (avInstalled) return;
+        avInstalled = true;
+        try {
+            Class<?> source = loader.loadClass(AV_PACKAGE + ".AudioSourceControl");
+            Class<?> trackChanged = loader.loadClass("com.mitsubishielectric.ada.framework.mcservice.TrackChanged");
+            Method doTrack = source.getDeclaredMethod("doTrackChanged", trackChanged);
+            final Method currentSource = source.getDeclaredMethod("getCurrentSourceInternal");
+            currentSource.setAccessible(true);
+            final Field sourceContext = source.getDeclaredField("mContext");
+            sourceContext.setAccessible(true);
+
+            XposedBridge.hookMethod(doTrack, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.hasThrowable()) return;
+                        Object active = currentSource.invoke(param.thisObject);
+                        if (!Integer.valueOf(CARPLAY_SOURCE).equals(active)) return;
+                        Object change = param.args[0];
+                        if (change == null) return;
+                        int kind = invokeInt(change, "getmType", -1);
+                        if (kind != 0 && kind != 2) return;
+                        Object info = invokeObj(change, "getmTrackInfo");
+                        if (info == null) return;
+                        String t = invokeString(info, "getmTitle");
+                        if (t == null || t.trim().isEmpty()) return;
+                        String a = invokeString(info, "getmArtist");
+                        int dur = invokeInt(info, "getmDuration", 0);
+                        Context app = (Context) sourceContext.get(param.thisObject);
+                        if (app != null) {
+                            app.sendBroadcast(new Intent(ACTION_ARTIST)
+                                    .setPackage(DISPLAY_PACKAGE)
+                                    .putExtra("title", t.trim())
+                                    .putExtra("artist", a == null ? "" : a.trim())
+                                    .putExtra("duration", dur));
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+
+            hookPlayback(source, currentSource, sourceContext, "onPlayStatus", "status");
+            hookPlayback(source, currentSource, sourceContext, "onPositionUpdate", "position");
+        } catch (Throwable ignored) {}
+    }
+
+    private static void hookPlayback(Class<?> source, final Method currentSource,
+            final Field sourceContext, String methodName, final String extra) throws NoSuchMethodException {
+        XposedBridge.hookMethod(source.getDeclaredMethod(methodName, int.class), new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                try {
+                    if (param.hasThrowable()) return;
+                    if (!Integer.valueOf(CARPLAY_SOURCE).equals(currentSource.invoke(param.thisObject))) return;
+                    Context app = (Context) sourceContext.get(param.thisObject);
+                    if (app != null) {
+                        app.sendBroadcast(new Intent(ACTION_PLAYBACK)
+                                .setPackage(DISPLAY_PACKAGE)
+                                .putExtra(extra, (Integer) param.args[0]));
+                    }
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    private static void handleDisplayDataInfo(Object notifyInfo) {
+        int source = invokeInt(notifyInfo, "getSource", -1);
+        Object displayData = invokeObj(notifyInfo, "getData");
+        Object payload = displayData != null ? invokeObj(displayData, "getData") : null;
+        if (payload == null) return;
+        String cls = payload.getClass().getSimpleName();
+        if ("CarPlayInfo".equals(cls)) {
+            String t = invokeString(payload, "getTrackName");
+            if (t != null && !t.trim().isEmpty()) {
+                title = t.trim();
+            }
+        } else if ("IpodInfo".equals(cls) || "AndroidAutoInfo".equals(cls)) {
+            String t = invokeString(payload, "getTrackName");
+            String a = invokeString(payload, "getArtistName");
+            if (t != null && !t.trim().isEmpty()) title = t.trim();
+            if (a != null) artist = a.trim();
+            if ("IpodInfo".equals(cls)) {
+                int dur = invokeInt(payload, "getTotalPlaytime", 0);
+                if (dur > 0) durationSec = dur;
+            }
+        }
+        if (source >= 0) {
+            fetchArtworkAsync(source);
+        }
+        notifyOverlay();
+    }
+
+    private static void fetchArtworkAsync(final int source) {
+        final ClassLoader loader = displayLoader;
+        if (loader == null || source < 0) return;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Class<?> ifAudioClass = loader.loadClass(INTERFACE_AUDIO);
+                    Object ifAudio = ifAudioClass.getMethod("getInstance").invoke(null);
+                    if (ifAudio == null) return;
+                    Method getArtWork = ifAudioClass.getMethod("getArtWork", int.class, HashMap.class);
+                    Object bmp = getArtWork.invoke(ifAudio, source, null);
+                    if (bmp instanceof Bitmap && !((Bitmap) bmp).isRecycled()) {
+                        artwork = (Bitmap) bmp;
+                        notifyOverlay();
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }, "Cluster111Art").start();
+    }
+
+    private static Object invokeObj(Object target, String name) {
+        try { return target.getClass().getMethod(name).invoke(target); } catch (Throwable t) { return null; }
+    }
+
+    private static String invokeString(Object target, String name) {
+        Object res = invokeObj(target, name);
+        return res instanceof String ? (String) res : null;
+    }
+
+    private static int invokeInt(Object target, String name, int fallback) {
+        Object res = invokeObj(target, name);
+        return res instanceof Integer ? (Integer) res : fallback;
+    }
+}

@@ -36,6 +36,7 @@ public final class OverlayRenderer implements Cluster111Hook.IOverlayRenderer {
         float artHeightPct = 0.47f;
         long fadeDurationMs = 250L;
         int fadeH = 10;
+        int sideFadeW = 26;
         int version = 0;
         private long lastMtime = -1L;
         private long lastCheckMs = 0L;
@@ -60,6 +61,7 @@ public final class OverlayRenderer implements Cluster111Hook.IOverlayRenderer {
                 artHeightPct = clamp(parseFloat(p, "artHeightPct", artHeightPct), 0.25f, 0.50f);
                 fadeDurationMs = Math.max(50L, parseLong(p, "fadeDurationMs", fadeDurationMs));
                 fadeH = Math.max(0, parseInt(p, "fadeH", fadeH));
+                sideFadeW = Math.max(0, parseInt(p, "sideFadeW", sideFadeW));
                 version++;
             } catch (Throwable ignored) {}
         }
@@ -86,6 +88,8 @@ public final class OverlayRenderer implements Cluster111Hook.IOverlayRenderer {
 
     private final Paint topFadePaint = new Paint();
     private final Paint botFadePaint = new Paint();
+    private final Paint leftFadePaint = new Paint();
+    private final Paint rightFadePaint = new Paint();
     private final Paint contrastGradPaint = new Paint();
     private final Paint textScrimPaint = new Paint();
     private final Paint trackBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -158,6 +162,10 @@ public final class OverlayRenderer implements Cluster111Hook.IOverlayRenderer {
             topFadePaint.setShader(new LinearGradient(0, 0, 0, cfg.fadeH, 0x88000000, 0x00000000, Shader.TileMode.CLAMP));
             botFadePaint.setShader(new LinearGradient(0, h - cfg.fadeH, 0, h, 0x00000000, 0x88000000, Shader.TileMode.CLAMP));
         }
+        if (cfg.sideFadeW > 0) {
+            leftFadePaint.setShader(new LinearGradient(0, 0, cfg.sideFadeW, 0, 0xCC000000, 0x00000000, Shader.TileMode.CLAMP));
+            rightFadePaint.setShader(new LinearGradient(w - cfg.sideFadeW, 0, w, 0, 0x00000000, 0xCC000000, Shader.TileMode.CLAMP));
+        }
 
         // Layer 1: Light ~46% translucent gradient so map color & streets stay clearly visible
         float gradW = w * cfg.gradPct;
@@ -185,10 +193,14 @@ public final class OverlayRenderer implements Cluster111Hook.IOverlayRenderer {
             applyConfig(w, h);
         }
 
-        // Subtle cluster edge fades
+        // Subtle cluster edge fades (top, bottom, and left/right tachometer separation)
         if (cfg.fadeH > 0) {
             canvas.drawRect(0, 0, w, cfg.fadeH, topFadePaint);
             canvas.drawRect(0, h - cfg.fadeH, w, h, botFadePaint);
+        }
+        if (cfg.sideFadeW > 0) {
+            canvas.drawRect(0, 0, cfg.sideFadeW, h, leftFadePaint);
+            canvas.drawRect(w - cfg.sideFadeW, 0, w, h, rightFadePaint);
         }
 
         NowPlayingTracker.State np = NowPlayingTracker.snapshot();

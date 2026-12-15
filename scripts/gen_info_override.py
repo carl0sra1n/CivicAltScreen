@@ -13,7 +13,7 @@ def main():
     p.add_argument("--fps", type=int, default=60)
     p.add_argument("--safe-x", type=int, default=210)
     p.add_argument("--safe-y", type=int, default=10)
-    p.add_argument("--safe-w", type=int, default=374)
+    p.add_argument("--safe-w", type=int, default=348)
     p.add_argument("--safe-h", type=int, default=172)
     p.add_argument("--main-fps", type=int, default=60, help="Main display maxFPS (default: 60)")
     p.add_argument("--main-w-mm", type=int, default=175, help="Main display widthPhysical mm (default: 175)")

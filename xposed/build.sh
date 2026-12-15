@@ -17,10 +17,11 @@ javac --release 8 -classpath "$platform:$work/api" -d "$work/classes" src/dev/au
     --output "$work/uidex" "$work/classes/dev/autohack/cluster111/OverlayRenderer"*.class
 rm -f build/cluster_ui.jar
 (cd "$work/uidex" && zip -q "$OLDPWD/build/cluster_ui.jar" classes.dex || zip -q - "$work/uidex/classes.dex" > /dev/null)
-python3 - "$work/uidex/classes.dex" "build/cluster_ui.jar" << 'EOF'
+python3 - "$work/uidex/classes.dex" "assets/carplay_logo.png" "build/cluster_ui.jar" << 'EOF'
 import sys, zipfile
-with zipfile.ZipFile(sys.argv[2], "w", compression=zipfile.ZIP_DEFLATED) as zf:
+with zipfile.ZipFile(sys.argv[3], "w", compression=zipfile.ZIP_DEFLATED) as zf:
     zf.write(sys.argv[1], "classes.dex")
+    zf.write(sys.argv[2], "carplay_logo.png")
 EOF
 
 # 2. Build host Xposed APK (excluding OverlayRenderer so DexClassLoader owns it)

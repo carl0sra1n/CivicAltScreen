@@ -10,18 +10,18 @@ Native dual-screen Apple CarPlay for the **2016 Honda Civic (MY16ADA)** head uni
 - **Stock `/system/bin/jmcs` untouched on disk:** Uses a reversible `mount --bind` wrapper + `LD_PRELOAD` (`libcp_p2.so`).
 - **Dual-screen negotiation (`iOS 27.0.1` tested):**
   - Injects `enabledFeatures: ["altScreen", "viewAreas"]` into `SETUP` (`CSeq: 1`).
-  - Overrides `GET /info` with `displays[0]` at **`800×480@60`** (`175×105 mm` for sharper UI scaling) and `displays[1]` (`584×192@60`, `initialURL: "maps:/car/instrumentcluster/map"`, `viewAreas` + `safeArea` `196,0,388,192`), while patching the 3 runtime `hidDevices` UUIDs (`Touch Screen`, `Hard buttons`, `Telephony`) **in-place** so main-screen touch keeps working.
+  - Overrides `GET /info` with `displays[0]` at **`800×480@60`** (`175×105 mm` for sharper UI scaling) and `displays[1]` (`584×192@60`, `initialURL: "maps:/car/instrumentcluster/map"`, `viewAreas` + `safeArea` `210,10,374,172`), while patching the 3 runtime `hidDevices` UUIDs (`Touch Screen`, `Hard buttons`, `Telephony`) **in-place** so main-screen touch keeps working.
   - Answers `POST /command` `suggestUI` with `200 OK` (`{}`) instead of `jmcs`'s stock `422`.
   - Intercepts `SETUP` for `type: 111` and redirects it to an `AF_INET6` (`IPV6_V6ONLY = 0`) TCP listener inside the hook.
-- **Live `Type111` AES-CTR decryption & GOP replay:**
+- **Live `Type111` AES-CTR decryption & clean IDR keyframe startup:**
   - Inline-hooks `AirPlay_DeriveAESKeySHA512ForScreen` (via runtime ASLR base from `/proc/self/maps`, guarded by `g_orig_saved` across reconnects) to capture the AirPlay `master key`, then calls `jmcs`'s own `AirPlay_DeriveAESKeySHA512ForScreen`, `AES_CTR_Init`, and `AES_CTR_Update` to decrypt `Type111` frames in real time.
-  - Maintains a `512 KB` GOP replay buffer (`g_gop_buf`) and clean control-fd teardown (`g_active_ctrl_fd`) so reconnecting or switching cluster pages never stalls on a missing keyframe.
+  - Maintains a `512 KB` GOP replay buffer (`g_gop_buf`) reset cleanly on new `stream111` / `AVCC` connections (and guarded so `g_gop_buf` always begins on an IDR keyframe), alongside `seenIdr`, `MediaCodec.BUFFER_FLAG_SYNC_FRAME`, and retry-guarded `dequeueInputBuffer` in `Cluster111Hook.java` to eliminate first-frame P-frame macroblock corruption.
 - **Concurrent Tegra 3 `MediaCodec` on `Display 1`:**
   - Streams `[u32 len][u8 is_config][Annex-B NALU]` over an abstract Unix domain socket (`@cp_s111`, no `INTERNET` permission needed) to an Xposed hook in `externaldisplay` (`SurfaceView` at `584×192, y=20` inside a persistent `TYPE_SYSTEM_OVERLAY` window with a dedicated `Cluster111Drain` thread, sliding offscreen at `x=-2000` when switching away from `0x3c`/`0x3d` so `Surface` and decoder colors never corrupt).
-- **OEM-integrated Now Playing + Artwork (`NowPlayingTracker.java` + `OverlayRenderer.java`):**
-  - Hooks `externaldisplay` (`ContentsManager` + `InterfaceAudio.getArtWork`) and `avapservice` (`AudioSourceControl.doTrackChanged`, `onPlayStatus`, `onPositionUpdate`) to render a **vertical left-side Now Playing panel** (`x=0..196`) over a subtle translucent scrim (`0x50`) so the live map remains visible behind it.
-  - Displays `82×82` rounded album artwork, `2 px` Honda cyan (`#00B8FF`) progress hairline, centered **bold** track title + artist with cosine ease-in-out ping-pong marquee scroll for long names, and `m:ss / m:ss` timing (converted from `avapservice` milliseconds).
-  - `displays[1]` `safeArea` (`196,0,388,192`) keeps Apple Maps / Google Maps labels and turn banners in the right `388×192` region, clear of the Now Playing column.
+- **3-Layer OEM Cockpit UI (`NowPlayingTracker.java` + `OverlayRenderer.java`):**
+  - **Layer 0 (100% Map Surface):** Full `584×192@60` CarPlay navigation surface with native `safeArea` (`210,10,374,172`) reserving the left 36% for media.
+  - **Layer 1 (Contrast Gradient):** Seamless horizontal gradient (`46% → 42% → 34% → 16% → 0%` across `0%..50%` width) plus a subtle radial text scrim so map roads stay visible end-to-end without vertical seams or solid cards.
+  - **Layer 2 (Frameless Media Overlay):** Vertically centered `47%`-height rounded artwork with progressive 2× downscaled official Apple CarPlay source badge (`27%` of artwork width, shown only when CarPlay is active), `2.25 px` cyan progress bar, tabular `m:ss` timestamps, centered **bold** track title + artist with `...` ellipsis truncation, and `250 ms` fade-in/fade-out transitions.
 - **Hot-reload UI without rebooting:**
   - `Cluster111Hook.java` loads `OverlayRenderer` from `/data/local/tmp/cluster_ui.jar` via `DexClassLoader` and reads layout/style overrides from `/data/local/tmp/np_style.cfg` (`mode=vertical|horizontal`, `artSize`, `scrimAlpha`, font sizes, `centerVertical`), reloading live within ~1 s without rebooting the HU.
 - **Navigation-only track-popup suppression:**
@@ -103,7 +103,7 @@ HU_ADDR=<HU_IP>:5555 ./scripts/deploy.sh
 3. Plug your iPhone in via USB once so `hook.c` dumps your HU's original `/info` binary plist to `/data/local/tmp/cp_info_orig.bin`.
 
 ### 3. Generate `cp_info_override.bin` and push it
-Pull `/data/local/tmp/cp_info_orig.bin` and generate `cp_info_override.bin` (already tuned for `584×192` at `y=20` below the `0 km/h` digits, with `safeArea` `40,18,504,146` above the bottom gradient):
+Pull `/data/local/tmp/cp_info_orig.bin` and generate `cp_info_override.bin` (already tuned for `584×192` at `y=20` below the `0 km/h` digits, with `safeArea` `210,10,374,172` clear of the left media overlay):
 ```sh
 adb -s <HU_IP>:5555 shell "su -c 'chmod 644 /data/local/tmp/cp_info_orig.bin'"
 adb -s <HU_IP>:5555 pull /data/local/tmp/cp_info_orig.bin cp_info_orig.bin

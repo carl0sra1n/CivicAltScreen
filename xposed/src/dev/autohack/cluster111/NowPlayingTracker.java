@@ -32,14 +32,17 @@ public final class NowPlayingTracker {
         public final int positionSec;
         public final int durationSec;
         public final boolean playing;
+        public final boolean isCarPlay;
         public final Bitmap artwork;
 
-        State(String title, String artist, int positionSec, int durationSec, boolean playing, Bitmap artwork) {
+        State(String title, String artist, int positionSec, int durationSec,
+                boolean playing, boolean isCarPlay, Bitmap artwork) {
             this.title = title;
             this.artist = artist;
             this.positionSec = positionSec;
             this.durationSec = durationSec;
             this.playing = playing;
+            this.isCarPlay = isCarPlay;
             this.artwork = artwork;
         }
     }
@@ -50,6 +53,7 @@ public final class NowPlayingTracker {
     private static volatile int durationSec = 0;
     private static volatile boolean carPlayTimingActive = false;
     private static volatile boolean playing = false;
+    private static volatile boolean isCarPlay = false;
     private static volatile Bitmap artwork = null;
     private static volatile View overlayView = null;
     private static volatile ClassLoader displayLoader = null;
@@ -63,7 +67,7 @@ public final class NowPlayingTracker {
     }
 
     public static State snapshot() {
-        return new State(title, artist, positionSec, durationSec, playing, artwork);
+        return new State(title, artist, positionSec, durationSec, playing, isCarPlay, artwork);
     }
 
     private static void notifyOverlay() {
@@ -87,6 +91,7 @@ public final class NowPlayingTracker {
                 public void onReceive(Context c, Intent intent) {
                     if (intent == null) return;
                     if (ACTION_PLAYBACK.equals(intent.getAction())) {
+                        isCarPlay = true;
                         if (intent.hasExtra("status")) {
                             int st = intent.getIntExtra("status", -1);
                             playing = (st == 1 || st == 2);
@@ -97,6 +102,7 @@ public final class NowPlayingTracker {
                         }
                         notifyOverlay();
                     } else if (ACTION_ARTIST.equals(intent.getAction())) {
+                        isCarPlay = true;
                         String t = intent.getStringExtra("title");
                         String a = intent.getStringExtra("artist");
                         int d = intent.getIntExtra("duration", 0);
@@ -156,6 +162,8 @@ public final class NowPlayingTracker {
                             playing = (st == 1 || st == 2);
                         }
                         if (src >= 0) {
+                            isCarPlay = (src == CARPLAY_SOURCE);
+                            if (!isCarPlay) carPlayTimingActive = false;
                             fetchArtworkAsync(src);
                         }
                         notifyOverlay();
@@ -236,7 +244,12 @@ public final class NowPlayingTracker {
         Object payload = displayData != null ? invokeObj(displayData, "getData") : null;
         if (payload == null) return;
         String cls = payload.getClass().getSimpleName();
+        if (source >= 0) {
+            isCarPlay = (source == CARPLAY_SOURCE);
+            if (!isCarPlay) carPlayTimingActive = false;
+        }
         if ("CarPlayInfo".equals(cls)) {
+            isCarPlay = true;
             String t = invokeString(payload, "getTrackName");
             if (t != null && !t.trim().isEmpty()) {
                 title = t.trim();

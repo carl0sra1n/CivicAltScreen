@@ -287,6 +287,9 @@ static void gop_append_nalu(const uint8_t *nalu_with_sc, size_t len, int is_idr)
     if (is_idr) {
         g_gop_len = 0;
         g_gop_count = 0;
+    } else if (g_gop_count == 0) {
+        pthread_mutex_unlock(&g_viewer_lock);
+        return;
     }
     if (g_gop_count < 512 && g_gop_len + len <= GOP_BUF_SIZE) {
         g_gop_offsets[g_gop_count] = (uint32_t)g_gop_len;
@@ -519,6 +522,10 @@ static void *stream111_client_thread(void *arg) {
     int c = (int)(intptr_t)arg;
     int my_gen = g_stream111_gen;
     log_str("[cp_p2] stream111 client connected!\n");
+    pthread_mutex_lock(&g_viewer_lock);
+    g_gop_len = 0;
+    g_gop_count = 0;
+    pthread_mutex_unlock(&g_viewer_lock);
 
     int h264_fd = open("/data/local/tmp/cp_stream111_dec.h264", O_WRONLY | O_CREAT | O_TRUNC, 0666);
     size_t saved = 0;
@@ -544,6 +551,10 @@ static void *stream111_client_thread(void *arg) {
 
         if (opcode == 0x01) {
             log_str("[cp_p2] s111 got AVCC config!\n");
+            pthread_mutex_lock(&g_viewer_lock);
+            g_gop_len = 0;
+            g_gop_count = 0;
+            pthread_mutex_unlock(&g_viewer_lock);
             write_annexb_avcc_config(h264_fd, payload, plen, &saved);
         } else if (opcode == 0x00 && plen > 0) {
             if (!aes_ready) {

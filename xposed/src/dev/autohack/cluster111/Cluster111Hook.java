@@ -29,9 +29,11 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import java.io.DataInputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.util.Properties;
 
 @SuppressWarnings("deprecation")
 public final class Cluster111Hook implements IXposedHookZygoteInit {
@@ -205,6 +207,9 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                 }
 
                 /* Mount persistent Display 1 windows (never destroyed on page switch) */
+                final int[] mapRect = readMapRect();
+                final int mapX = mapRect[0];
+                final int mapW = mapRect[1];
                 final AbsoluteLayout target = currentContainer;
                 if (target == null) throw new RuntimeException("no container");
                 final Cluster111View[] svRef = new Cluster111View[1];
@@ -226,6 +231,7 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
 
                             boolean shown = target.isShown();
                             int initX = shown ? baseLoc[0] : -2000;
+                            int initMapX = shown ? (baseLoc[0] + mapX) : -2000;
                             int baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                                     | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                                     | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
@@ -233,7 +239,7 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
 
                             Cluster111View v = new Cluster111View(d1Ctx);
                             WindowManager.LayoutParams svLp = new WindowManager.LayoutParams(
-                                    PANEL_WIDTH, PANEL_HEIGHT, initX, baseLoc[1] + PANEL_Y,
+                                    mapW, PANEL_HEIGHT, initMapX, baseLoc[1] + PANEL_Y,
                                     WindowManager.LayoutParams.TYPE_SYSTEM_OVERLAY,
                                     baseFlags, PixelFormat.TRANSLUCENT);
                             svLp.gravity = Gravity.TOP | Gravity.LEFT;
@@ -285,9 +291,8 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                         boolean nowShown = (c != null && c.isShown());
                         if (nowShown != lastShown) {
                             lastShown = nowShown;
-                            int nx = nowShown ? baseLoc[0] : -2000;
-                            svLpFinal.x = nx;
-                            gvLpFinal.x = nx;
+                            svLpFinal.x = nowShown ? (baseLoc[0] + mapX) : -2000;
+                            gvLpFinal.x = nowShown ? baseLoc[0] : -2000;
                             try {
                                 wFinal.updateViewLayout(svFinal, svLpFinal);
                                 wFinal.updateViewLayout(gvFinal, gvLpFinal);
@@ -297,13 +302,13 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                     }
                 });
 
-                MediaFormat fmt = MediaFormat.createVideoFormat("video/avc", PANEL_WIDTH, PANEL_HEIGHT);
+                MediaFormat fmt = MediaFormat.createVideoFormat("video/avc", mapW, PANEL_HEIGHT);
                 fmt.setByteBuffer("csd-0", ByteBuffer.wrap(spsPps));
                 final MediaCodec codec = MediaCodec.createDecoderByType("video/avc");
                 codec.configure(fmt, surface, null, 0);
                 codec.start();
                 stream111Active = true;
-                logFile("MediaCodec started on Display 1 (584x192)");
+                logFile("MediaCodec started on Display 1 (" + mapW + "x" + PANEL_HEIGHT + " @ x=" + mapX + ")");
 
                 ByteBuffer[] inBufs = codec.getInputBuffers();
                 final Cluster111View vRef = sv;
@@ -332,6 +337,7 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                 drainThread.start();
 
                 long ptsUs = 0;
+                boolean seenIdr = false;
                 try {
                     while (sv.isSurfaceValid()) {
                         int len = dis.readInt();
@@ -341,13 +347,25 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                         dis.readFully(data);
                         if (flags == 1) continue;
 
-                        int inIdx = codec.dequeueInputBuffer(10000);
+                        int nalType = (len > 4) ? (data[4] & 0x1f) : 0;
+                        if (nalType == 5) {
+                            seenIdr = true;
+                        } else if (!seenIdr && nalType != 7 && nalType != 8) {
+                            continue;
+                        }
+
+                        int inIdx = -1;
+                        for (int tries = 0; tries < 20 && sv.isSurfaceValid(); tries++) {
+                            inIdx = codec.dequeueInputBuffer(25000);
+                            if (inIdx >= 0) break;
+                        }
                         if (inIdx >= 0) {
                             ByteBuffer buf = inBufs[inIdx];
                             buf.clear();
                             buf.put(data);
-                            ptsUs += 33333;
-                            codec.queueInputBuffer(inIdx, 0, len, ptsUs, 0);
+                            ptsUs += 16667;
+                            int bufFlags = (nalType == 5) ? MediaCodec.BUFFER_FLAG_SYNC_FRAME : 0;
+                            codec.queueInputBuffer(inIdx, 0, len, ptsUs, bufFlags);
                         }
                     }
                 } finally {
@@ -377,6 +395,25 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
             }
             try { Thread.sleep(500); } catch (InterruptedException ignored) { break; }
         }
+    }
+
+    private static int[] readMapRect() {
+        int mapX = 0;
+        int mapW = PANEL_WIDTH;
+        File f = new File("/data/local/tmp/np_style.cfg");
+        if (f.exists()) {
+            Properties p = new Properties();
+            try {
+                FileInputStream fis = new FileInputStream(f);
+                p.load(fis);
+                fis.close();
+                mapX = Integer.parseInt(p.getProperty("mapX", "0").trim());
+                mapW = Integer.parseInt(p.getProperty("mapWidth", String.valueOf(PANEL_WIDTH)).trim());
+            } catch (Throwable ignored) {}
+        }
+        if (mapX < 0 || mapX >= PANEL_WIDTH) mapX = 0;
+        if (mapW <= 0 || mapX + mapW > PANEL_WIDTH) mapW = PANEL_WIDTH - mapX;
+        return new int[]{mapX, mapW};
     }
 
     private static final class Cluster111View extends SurfaceView implements SurfaceHolder.Callback {

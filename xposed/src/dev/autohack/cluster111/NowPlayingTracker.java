@@ -33,16 +33,21 @@ public final class NowPlayingTracker {
         public final int durationSec;
         public final boolean playing;
         public final boolean isCarPlay;
+        public final boolean streamActive;
+        public final String sourceLabel;
         public final Bitmap artwork;
 
         State(String title, String artist, int positionSec, int durationSec,
-                boolean playing, boolean isCarPlay, Bitmap artwork) {
+                boolean playing, boolean isCarPlay, boolean streamActive,
+                String sourceLabel, Bitmap artwork) {
             this.title = title;
             this.artist = artist;
             this.positionSec = positionSec;
             this.durationSec = durationSec;
             this.playing = playing;
             this.isCarPlay = isCarPlay;
+            this.streamActive = streamActive;
+            this.sourceLabel = sourceLabel;
             this.artwork = artwork;
         }
     }
@@ -54,6 +59,8 @@ public final class NowPlayingTracker {
     private static volatile boolean carPlayTimingActive = false;
     private static volatile boolean playing = false;
     private static volatile boolean isCarPlay = false;
+    private static volatile boolean streamActive = false;
+    private static volatile String sourceLabel = "Audio";
     private static volatile Bitmap artwork = null;
     private static volatile View overlayView = null;
     private static volatile ClassLoader displayLoader = null;
@@ -66,14 +73,26 @@ public final class NowPlayingTracker {
         overlayView = v;
     }
 
+    public static void setStreamActive(boolean active) {
+        if (streamActive != active) {
+            streamActive = active;
+            notifyOverlay();
+        }
+    }
+
     public static State snapshot() {
-        return new State(title, artist, positionSec, durationSec, playing, isCarPlay, artwork);
+        return new State(title, artist, positionSec, durationSec,
+                playing, isCarPlay, streamActive, sourceLabel, artwork);
     }
 
     private static void notifyOverlay() {
-        View v = overlayView;
+        final View v = overlayView;
         if (v != null) {
-            v.postInvalidate();
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+                @Override public void run() {
+                    v.invalidate();
+                }
+            });
         }
     }
 
@@ -92,6 +111,7 @@ public final class NowPlayingTracker {
                     if (intent == null) return;
                     if (ACTION_PLAYBACK.equals(intent.getAction())) {
                         isCarPlay = true;
+                        sourceLabel = "Apple CarPlay";
                         if (intent.hasExtra("status")) {
                             int st = intent.getIntExtra("status", -1);
                             playing = (st == 1 || st == 2);
@@ -103,6 +123,7 @@ public final class NowPlayingTracker {
                         notifyOverlay();
                     } else if (ACTION_ARTIST.equals(intent.getAction())) {
                         isCarPlay = true;
+                        sourceLabel = "Apple CarPlay";
                         String t = intent.getStringExtra("title");
                         String a = intent.getStringExtra("artist");
                         int d = intent.getIntExtra("duration", 0);
@@ -246,10 +267,12 @@ public final class NowPlayingTracker {
         String cls = payload.getClass().getSimpleName();
         if (source >= 0) {
             isCarPlay = (source == CARPLAY_SOURCE);
+            sourceLabel = mapSourceName(source);
             if (!isCarPlay) carPlayTimingActive = false;
         }
         if ("CarPlayInfo".equals(cls)) {
             isCarPlay = true;
+            sourceLabel = "Apple CarPlay";
             String t = invokeString(payload, "getTrackName");
             if (t != null && !t.trim().isEmpty()) {
                 title = t.trim();
@@ -263,11 +286,54 @@ public final class NowPlayingTracker {
                 int dur = invokeInt(payload, "getTotalPlaytime", 0);
                 if (dur > 0) durationSec = dur;
             }
+        } else if ("DataInfo".equals(cls)) {
+            String t = invokeString(payload, "getTrackName");
+            int fileNo = invokeInt(payload, "getFileNo", -1);
+            if (t != null && !t.trim().isEmpty()) title = t.trim();
+            artist = fileNo > 0 ? ("Archivo #" + fileNo) : sourceLabel;
+            int dur = invokeInt(payload, "getDuration", 0);
+            if (dur > 0) durationSec = dur;
+        } else if ("AvTrack".equals(cls)) {
+            String t = invokeString(payload, "getName");
+            int trackNo = invokeInt(payload, "getTrackNo", -1);
+            if (t != null && !t.trim().isEmpty()) title = t.trim();
+            artist = trackNo > 0 ? ("Pista " + trackNo) : sourceLabel;
+        } else if ("AvRadioStatus".equals(cls)) {
+            int band = invokeInt(payload, "getBandType", -1);
+            int freq = invokeInt(payload, "getFrequency", 0);
+            String station = invokeString(payload, "getStationName");
+            String name = invokeString(payload, "getName");
+            String freqStr = formatRadioFreq(band, freq);
+            String bandLabel = (band == 0) ? "Radio AM" : "Radio FM";
+            sourceLabel = bandLabel;
+            title = (station != null && !station.trim().isEmpty()) ? station.trim()
+                    : ((name != null && !name.trim().isEmpty()) ? name.trim()
+                    : (!freqStr.isEmpty() ? freqStr : bandLabel));
+            artist = (!freqStr.isEmpty() && !freqStr.equals(title)) ? freqStr : bandLabel;
+            durationSec = 0;
+            positionSec = 0;
         }
         if (source >= 0) {
             fetchArtworkAsync(source);
         }
         notifyOverlay();
+    }
+
+    private static String mapSourceName(int source) {
+        switch (source) {
+            case 0: case 23: case 24: return "Radio FM";
+            case 1: return "Radio AM";
+            case 2: case 11: case 12: return "USB / iPod";
+            case 5: case 6: return "Bluetooth";
+            case CARPLAY_SOURCE: return "Apple CarPlay";
+            default: return "Audio";
+        }
+    }
+
+    private static String formatRadioFreq(int band, int freq) {
+        if (freq <= 0) return "";
+        if (band == 0) return freq + " kHz";
+        return String.format("%.1f MHz", freq / 100.0);
     }
 
     private static void fetchArtworkAsync(final int source) {

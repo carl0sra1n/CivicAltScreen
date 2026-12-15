@@ -673,6 +673,19 @@ static uint64_t parse_stream_id_from_bplist(const uint8_t *bp, size_t len) {
             return v;
         }
     }
+    const char *u = "0b60dd42-8596-4d5d-bf4f-42feeef1ea4e";
+    for (size_t i = 0; i + 36 < len; i++) {
+        if (memcmp(bp + i, u, 36) == 0) {
+            size_t end = (i + 36 + 16 < len) ? (i + 36 + 16) : (len - 9);
+            for (size_t j = i + 36; j <= end && j + 8 < len; j++) {
+                if (bp[j] == 0x13) {
+                    uint64_t v = 0;
+                    for (int k = 0; k < 8; k++) v = (v << 8) | bp[j + 1 + k];
+                    return v;
+                }
+            }
+        }
+    }
     return 0;
 }
 

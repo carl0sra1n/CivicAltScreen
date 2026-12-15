@@ -14,7 +14,9 @@ import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Message;
 import android.os.SystemClock;
+import android.util.Log;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.Surface;
@@ -52,6 +54,10 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
     private static volatile Context appContext = null;
     private static volatile boolean pollerStarted = false;
     private static volatile boolean stream111Active = false;
+    private static volatile GradientOverlayView persistentOverlay = null;
+    private static volatile WindowManager.LayoutParams persistentOverlayLp = null;
+    private static volatile WindowManager persistentWm = null;
+    private static final int[] persistentBaseLoc = new int[2];
 
     private static void logFile(String msg) {
         Context ctx = appContext;
@@ -100,7 +106,10 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                     if (screenId != COMPASS_SCREEN && screenId != TURN_BY_TURN_SCREEN) return;
                     Object res = getView.invoke(hook.thisObject, screenId);
                     if (res instanceof AbsoluteLayout) {
-                        currentContainer = (AbsoluteLayout) res;
+                        AbsoluteLayout container = (AbsoluteLayout) res;
+                        hideContainerChildren(container);
+                        currentContainer = container;
+                        ensurePersistentOverlay(container);
                         ensurePoller();
                     }
                 }
@@ -108,9 +117,79 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
             registered = true;
             logFile("hooked MainScreenControl");
             hookSuppressTrackPopup(loader);
+            hookSteeringMenu(loader);
         } catch (Throwable t) {
             logFile("hook ERR: " + t);
         }
+    }
+
+    private static void hookSteeringMenu(ClassLoader loader) {
+        try {
+            Class<?> listener = loader.loadClass(
+                    DISPLAY_PACKAGE + ".ExternalDisplayOutService$StrgSwEventPriorityApServiceListener");
+            Method m = listener.getDeclaredMethod("onNotifyStrgKeyEventPriority", int.class, int.class, int.class);
+            m.setAccessible(true);
+            XposedBridge.hookMethod(m, new XC_MethodHook() {
+                private boolean eatNextEnterRelease = false;
+
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!isNavPageVisible()) return;
+                    GradientOverlayView gv = persistentOverlay;
+                    if (gv == null) return;
+                    int key = (Integer) param.args[0];
+                    int state = (Integer) param.args[1]; // 1=press, 0=release
+                    if (key < 4 || key > 8) return;
+
+                    int mapped = 0;
+                    if (key == 7) mapped = 1;       // UP
+                    else if (key == 8) mapped = 2;  // DOWN
+                    else if (key == 5) mapped = 3;  // LEFT
+                    else if (key == 6) mapped = 4;  // RIGHT
+                    else if (key == 4) mapped = 5;  // ENTER
+
+                    boolean open = gv.isMenuOpen();
+                    if (!open) {
+                        if (key == 4 && state == 1) {
+                            if (gv.dispatchMenuKey(mapped)) {
+                                eatNextEnterRelease = true;
+                                invalidateOnUi(gv);
+                                logFile("menu opened via ENTER");
+                                param.setResult(Boolean.TRUE);
+                            }
+                        } else if (key == 4 && state == 0 && eatNextEnterRelease) {
+                            eatNextEnterRelease = false;
+                            param.setResult(Boolean.TRUE);
+                        }
+                        return;
+                    }
+
+                    if (state == 1) {
+                        gv.dispatchMenuKey(mapped);
+                        invalidateOnUi(gv);
+                        logFile("menu key=" + key + " openNow=" + gv.isMenuOpen());
+                        if (key == 4 && !gv.isMenuOpen()) {
+                            eatNextEnterRelease = true;
+                        }
+                    } else if (key == 4 && state == 0 && eatNextEnterRelease) {
+                        eatNextEnterRelease = false;
+                    }
+                    param.setResult(Boolean.TRUE);
+                }
+            });
+            logFile("hooked onNotifyStrgKeyEventPriority");
+        } catch (Throwable t) {
+            logFile("hookSteeringMenu ERR: " + t);
+        }
+    }
+
+    private static void invalidateOnUi(final View v) {
+        if (v == null) return;
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override public void run() {
+                v.invalidate();
+            }
+        });
     }
 
     private static boolean isNavPageVisible() {
@@ -126,7 +205,7 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
             XposedBridge.hookMethod(m, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (stream111Active && isNavPageVisible()) {
+                    if (isNavPageVisible()) {
                         param.setResult(Boolean.FALSE);
                     }
                 }
@@ -138,7 +217,7 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
             XposedBridge.hookMethod(m, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (stream111Active && isNavPageVisible()) {
+                    if (isNavPageVisible()) {
                         param.setResult(Boolean.FALSE);
                     }
                 }
@@ -155,13 +234,75 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                 XposedBridge.hookMethod(m, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        if (stream111Active && isNavPageVisible()) {
+                        if (isNavPageVisible()) {
                             param.setResult(null);
                         }
                     }
                 });
             } catch (Throwable ignored) {}
         }
+    }
+
+    private static void hideContainerChildren(AbsoluteLayout container) {
+        if (container == null) return;
+        for (int i = 0; i < container.getChildCount(); i++) {
+            View child = container.getChildAt(i);
+            if (child != null && child.getVisibility() != View.INVISIBLE) {
+                child.setVisibility(View.INVISIBLE);
+            }
+        }
+    }
+
+    private static synchronized void ensurePersistentOverlay(final AbsoluteLayout target) {
+        if (persistentOverlay != null || target == null) return;
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                if (persistentOverlay != null) return;
+                try {
+                    target.getLocationOnScreen(persistentBaseLoc);
+                    DisplayManager dm = (DisplayManager) target.getContext().getSystemService(Context.DISPLAY_SERVICE);
+                    Display d1 = dm.getDisplay(1);
+                    Context d1Ctx = (d1 != null) ? target.getContext().createDisplayContext(d1) : target.getContext();
+                    WindowManager w = (WindowManager) d1Ctx.getSystemService(Context.WINDOW_SERVICE);
+                    int initX = target.isShown() ? persistentBaseLoc[0] : -2000;
+                    int baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+                    GradientOverlayView g = new GradientOverlayView(d1Ctx);
+                    NowPlayingTracker.setOverlayView(g);
+                    WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                            PANEL_WIDTH, PANEL_HEIGHT, initX, persistentBaseLoc[1] + PANEL_Y,
+                            WindowManager.LayoutParams.TYPE_SYSTEM_ERROR,
+                            baseFlags, PixelFormat.TRANSLUCENT);
+                    lp.gravity = Gravity.TOP | Gravity.LEFT;
+                    w.addView(g, lp);
+                    persistentOverlay = g;
+                    persistentOverlayLp = lp;
+                    persistentWm = w;
+                    logFile("mounted persistent default overlay on Display 1");
+
+                    mainHandler.post(new Runnable() {
+                        boolean lastShown = target.isShown();
+                        @Override public void run() {
+                            AbsoluteLayout c = currentContainer;
+                            boolean nowShown = (c != null && c.isShown());
+                            if (nowShown != lastShown && persistentOverlay != null && persistentWm != null) {
+                                lastShown = nowShown;
+                                persistentOverlayLp.x = nowShown ? persistentBaseLoc[0] : -2000;
+                                try {
+                                    persistentWm.updateViewLayout(persistentOverlay, persistentOverlayLp);
+                                } catch (Throwable ignored) {}
+                            }
+                            mainHandler.postDelayed(this, 100);
+                        }
+                    });
+                } catch (Throwable t) {
+                    logFile("persistentOverlay ERR: " + t);
+                }
+            }
+        });
     }
 
     private static synchronized void ensurePoller() {
@@ -182,7 +323,6 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
             }
             LocalSocket sock = null;
             Cluster111View sv = null;
-            GradientOverlayView gv = null;
             WindowManager wm = null;
             final boolean[] visLoop = new boolean[]{true};
 
@@ -213,10 +353,8 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                 final AbsoluteLayout target = currentContainer;
                 if (target == null) throw new RuntimeException("no container");
                 final Cluster111View[] svRef = new Cluster111View[1];
-                final GradientOverlayView[] gvRef = new GradientOverlayView[1];
                 final WindowManager[] wmRef = new WindowManager[1];
                 final WindowManager.LayoutParams[] svLpRef = new WindowManager.LayoutParams[1];
-                final WindowManager.LayoutParams[] gvLpRef = new WindowManager.LayoutParams[1];
                 final int[] baseLoc = new int[2];
                 final Object readyLock = new Object();
 
@@ -230,7 +368,6 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                             WindowManager w = (WindowManager) d1Ctx.getSystemService(Context.WINDOW_SERVICE);
 
                             boolean shown = target.isShown();
-                            int initX = shown ? baseLoc[0] : -2000;
                             int initMapX = shown ? (baseLoc[0] + mapX) : -2000;
                             int baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                                     | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -245,20 +382,9 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                             svLp.gravity = Gravity.TOP | Gravity.LEFT;
                             w.addView(v, svLp);
 
-                            GradientOverlayView g = new GradientOverlayView(d1Ctx);
-                            NowPlayingTracker.setOverlayView(g);
-                            WindowManager.LayoutParams gvLp = new WindowManager.LayoutParams(
-                                    PANEL_WIDTH, PANEL_HEIGHT, initX, baseLoc[1] + PANEL_Y,
-                                    WindowManager.LayoutParams.TYPE_SYSTEM_OVERLAY,
-                                    baseFlags, PixelFormat.TRANSLUCENT);
-                            gvLp.gravity = Gravity.TOP | Gravity.LEFT;
-                            w.addView(g, gvLp);
-
                             svRef[0] = v;
-                            gvRef[0] = g;
                             wmRef[0] = w;
                             svLpRef[0] = svLp;
-                            gvLpRef[0] = gvLp;
                         } catch (Throwable t) {
                             logFile("winAdd ERR: " + t);
                         }
@@ -270,19 +396,16 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                     while (svRef[0] == null && wmRef[0] == null) readyLock.wait(2000);
                 }
                 sv = svRef[0];
-                gv = gvRef[0];
                 wm = wmRef[0];
                 if (sv == null || wm == null) throw new RuntimeException("window null");
 
                 Surface surface = sv.waitForSurface(3000);
                 if (surface == null) throw new RuntimeException("surface timeout");
 
-                /* Watch cluster page visibility and slide windows offscreen without destroying Surface */
+                /* Watch cluster page visibility and slide SurfaceView offscreen without destroying Surface */
                 final WindowManager wFinal = wm;
                 final Cluster111View svFinal = sv;
-                final GradientOverlayView gvFinal = gv;
                 final WindowManager.LayoutParams svLpFinal = svLpRef[0];
-                final WindowManager.LayoutParams gvLpFinal = gvLpRef[0];
                 mainHandler.post(new Runnable() {
                     boolean lastShown = target.isShown();
                     @Override public void run() {
@@ -292,10 +415,8 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                         if (nowShown != lastShown) {
                             lastShown = nowShown;
                             svLpFinal.x = nowShown ? (baseLoc[0] + mapX) : -2000;
-                            gvLpFinal.x = nowShown ? baseLoc[0] : -2000;
                             try {
                                 wFinal.updateViewLayout(svFinal, svLpFinal);
-                                wFinal.updateViewLayout(gvFinal, gvLpFinal);
                             } catch (Throwable ignored) {}
                         }
                         mainHandler.postDelayed(this, 100);
@@ -308,6 +429,7 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                 codec.configure(fmt, surface, null, 0);
                 codec.start();
                 stream111Active = true;
+                NowPlayingTracker.setStreamActive(true);
                 logFile("MediaCodec started on Display 1 (" + mapW + "x" + PANEL_HEIGHT + " @ x=" + mapX + ")");
 
                 ByteBuffer[] inBufs = codec.getInputBuffers();
@@ -377,20 +499,18 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                 logFile("poller: " + t.getClass().getSimpleName() + ": " + t.getMessage());
             } finally {
                 stream111Active = false;
+                NowPlayingTracker.setStreamActive(false);
                 visLoop[0] = false;
-                NowPlayingTracker.setOverlayView(null);
                 try { if (sock != null) sock.close(); } catch (Throwable ignored) {}
                 final WindowManager wRem = wm;
                 final Cluster111View svRem = sv;
-                final GradientOverlayView gvRem = gv;
-                if (wRem != null && (svRem != null || gvRem != null)) {
+                if (wRem != null && svRem != null) {
                     mainHandler.post(new Runnable() {
                         @Override public void run() {
-                            if (gvRem != null) try { wRem.removeView(gvRem); } catch (Throwable ignored) {}
-                            if (svRem != null) try { wRem.removeView(svRem); } catch (Throwable ignored) {}
+                            try { wRem.removeView(svRem); } catch (Throwable ignored) {}
                         }
                     });
-                    logFile("removed Cluster111 windows -> OEM restored");
+                    logFile("removed Cluster111 SurfaceView -> default Now Playing active");
                 }
             }
             try { Thread.sleep(500); } catch (InterruptedException ignored) { break; }
@@ -422,7 +542,6 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
 
         Cluster111View(Context uiCtx) {
             super(uiCtx);
-            setZOrderOnTop(true);
             getHolder().addCallback(this);
         }
 
@@ -465,6 +584,8 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
 
     public interface IOverlayRenderer {
         void draw(Canvas canvas, View host, int w, int h);
+        boolean isMenuOpen();
+        boolean onMenuKey(int key);
     }
 
     private static final class GradientOverlayView extends View {
@@ -480,6 +601,16 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
         GradientOverlayView(Context ctx) {
             super(ctx);
             maybeReloadRenderer();
+        }
+
+        boolean isMenuOpen() {
+            IOverlayRenderer r = dynamicRenderer;
+            return r != null && r.isMenuOpen();
+        }
+
+        boolean dispatchMenuKey(int key) {
+            IOverlayRenderer r = dynamicRenderer;
+            return r != null && r.onMenuKey(key);
         }
 
         private void maybeReloadRenderer() {
@@ -520,12 +651,22 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
             botPaint.setShader(new LinearGradient(0, h - fadeH, 0, h, 0x00000000, 0xFF000000, Shader.TileMode.CLAMP));
         }
 
+        private boolean lastLoggedMenu = false;
+        private boolean firstDrawLogged = false;
+
         @Override
         protected void onDraw(Canvas canvas) {
             int w = getWidth();
             int h = getHeight();
             maybeReloadRenderer();
             IOverlayRenderer r = dynamicRenderer;
+            boolean menu = (r != null && r.isMenuOpen());
+            if (!firstDrawLogged || menu != lastLoggedMenu) {
+                firstDrawLogged = true;
+                lastLoggedMenu = menu;
+                logFile("onDraw w=" + w + " h=" + h + " hw=" + canvas.isHardwareAccelerated()
+                        + " shown=" + isShown() + " menu=" + menu + " stream=" + stream111Active);
+            }
             if (r != null) {
                 try {
                     r.draw(canvas, this, w, h);

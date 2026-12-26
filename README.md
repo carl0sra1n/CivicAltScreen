@@ -2,7 +2,17 @@
 
 Native dual-screen Apple CarPlay for the **2016 Honda Civic (MY16ADA)** head unit (Mitsubishi Andromeda / NVIDIA Tegra 3 / ARMv7 / Android 4.2.2 API 17 / stock `jmcs`), projecting **Apple Maps / Google Maps (`Type111`)** onto the OEM instrument cluster (`Display 1`, pages `0x3c`/`0x3d`) while keeping full **CarPlay (`Type110`) + touch** on the 7" center display.
 
-> **Not Honda Hack screen cast:** All map rendering is offloaded from the iPhone over USB CarPlay (`Type111` H.264 stream) and hardware-decoded concurrently by Tegra 3 `MediaCodec`.
+> **Not Honda Hack screen cast:** All map rendering is offloaded from the iPhone over wired USB CarPlay (`Type111` H.264 stream) and hardware-decoded concurrently by Tegra 3 `MediaCodec`.
+
+---
+
+## Current Status & Known Limitations
+**Experimental / Work in Progress** (tested on one 2016 Honda Civic `MY16ADA`, firmware `1.F186.69`):
+
+- **Wired USB CarPlay only:** `Type111` second-screen streaming **does not work with wireless CarPlay dongles yet**. Tested wireless adapters (e.g. `AutoLink-5B28`) either do not support/forward `altScreen` (`Type111`) or drop back to 1-screen mode.
+- **Cluster UI & Navigation:** Live Apple Maps / Google Maps (`Type111`), steering-wheel D-pad overlay menu (`Vista`: `Mapa + Media` / `Solo Mapa` / `Solo Media`), Now Playing overlay, and boot mounting work on `1.F186.69`.
+- **Stability caveats:** Long-drive reliability and edge cases across sleep/wake cycles, fast reconnects, and factory service restarts are still being tested; occasional manual reconnects or HU reboots may still be required.
+- **Single firmware verified:** Offsets in `native/hook.c` are verified only for `1.F186.69`. Other firmwares are untested.
 
 ---
 
@@ -25,10 +35,10 @@ Native dual-screen Apple CarPlay for the **2016 Honda Civic (MY16ADA)** head uni
 - **Hot-reload UI without rebooting:**
   - `Cluster111Hook.java` loads `OverlayRenderer` from `/data/local/tmp/cluster_ui.jar` via `DexClassLoader` and reads layout/style overrides from `/data/local/tmp/np_style.cfg` (`mode=vertical|horizontal`, `artSize`, `scrimAlpha`, font sizes, `centerVertical`), reloading live within ~1 s without rebooting the HU.
 - **Navigation-only track-popup suppression:**
-  - Suppresses `Interface2Display.requestStrgSwEventFb` and `AudioContentsManager.requestStrgSwEventFb` **only while the cluster is on the navigation/compass page (`0x3c`/`0x3d`)** and `Type111` is active, preventing the OEM steering-wheel track popup from covering the map while keeping steering-wheel controls and the OEM Music cluster menu fully functional.
-- **Clean disconnect/reconnect & dongle bypass:**
-  - Unplugging the iPhone tears down `@cp_s111` and removes the cluster overlay, restoring the OEM compass immediately; plugging back in resumes automatically.
-  - Wireless CarPlay dongles that lack `updateSessionRequest` (e.g. `AutoLink-5B28`) automatically bypass the 2-screen override so they continue working in 1-screen stock mode.
+  - Filters `Interface2Display.requestStrgSwEventFb` (`requestFbType == 6`) alongside `AudioContentsManager.dispCurrentTrack` and `createAudioCurrentTrack` **only while the cluster is on the navigation page (`0x3c`/`0x3d`)**, preventing the OEM track-change popup from covering the map/Now Playing while keeping steering-wheel volume UI and next/prev track buttons working.
+- **Clean disconnect/reconnect & wireless dongle fallback:**
+  - Unplugging the iPhone tears down `@cp_s111`, clears stale Now Playing metadata, and returns to the idle cluster overlay; plugging back in resumes automatically.
+  - **Wireless CarPlay dongles are not supported for `Type111` yet:** tested wireless dongles (e.g. `AutoLink-5B28`) fall back to 1-screen stock mode (or fail to stream `Type111`).
 
 ---
 

@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -56,6 +57,7 @@ static pthread_mutex_t g_viewer_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_viewer_fd = -1;
 static int g_mc_fd = -1;
 static int g_viewer_started = 0;
+static int g_is_jmcs = 0;
 static uint8_t g_sps_pps[512];
 static size_t g_sps_pps_len = 0;
 #define GOP_BUF_SIZE (512 * 1024)
@@ -136,25 +138,10 @@ static void log_str(const char *s) {
 }
 
 static void log_packet(const char *dir, int sfd, const uint8_t *data, size_t len) {
-    char hdr[96];
-    int n = snprintf(hdr, sizeof(hdr), "\n=== %s fd=%d len=%u ===\n",
-                     dir, sfd, (unsigned)len);
-    if (n > 0) log_raw(hdr, (size_t)n);
-
-    size_t cap = len < 1024 ? len : 1024;
-    char out[2048];
-    size_t pos = 0;
-    for (size_t i = 0; i < cap && pos + 4 < sizeof(out); i++) {
-        uint8_t c = data[i];
-        if (c == '\r') continue;
-        if (c == '\n' || (c >= 0x20 && c <= 0x7e)) {
-            out[pos++] = (char)c;
-        } else {
-            out[pos++] = '.';
-        }
-    }
-    out[pos++] = '\n';
-    log_raw(out, pos);
+    (void)dir;
+    (void)sfd;
+    (void)data;
+    (void)len;
 }
 
 static void dump_file(const char *path, const uint8_t *data, size_t len) {
@@ -313,6 +300,13 @@ static void mc_send_gop_locked(int fd) {
     }
 }
 
+static void set_snd_timeout(int fd, int sec) {
+    struct timeval tv;
+    tv.tv_sec = sec;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
 static void *mc_thread(void *arg) {
     (void)arg;
     int s = socket(AF_INET6, SOCK_STREAM, 0);
@@ -337,6 +331,7 @@ static void *mc_thread(void *arg) {
     for (;;) {
         int c = real_accept(s, NULL, NULL);
         if (c < 0) continue;
+        set_snd_timeout(c, 2);
         pthread_mutex_lock(&g_viewer_lock);
         if (g_mc_fd >= 0) real_close(g_mc_fd);
         g_mc_fd = c;
@@ -377,6 +372,7 @@ static void *mc_unix_thread(void *arg) {
     for (;;) {
         int c = real_accept(s, NULL, NULL);
         if (c < 0) continue;
+        set_snd_timeout(c, 2);
         pthread_mutex_lock(&g_viewer_lock);
         if (g_mc_fd >= 0) real_close(g_mc_fd);
         g_mc_fd = c;
@@ -419,6 +415,7 @@ static void *viewer_thread(void *arg) {
     for (;;) {
         int c = real_accept(s, NULL, NULL);
         if (c < 0) continue;
+        set_snd_timeout(c, 2);
         pthread_mutex_lock(&g_viewer_lock);
         if (g_viewer_fd >= 0) real_close(g_viewer_fd);
         g_viewer_fd = c;
@@ -917,14 +914,28 @@ static ssize_t handle_tx_override(int sockfd, const char *tag, const uint8_t *p,
 __attribute__((constructor))
 static void init_hook(void) {
     resolve_syms();
-    char msg[96];
-    int n = snprintf(msg, sizeof(msg), "[cp_p2] loaded pid=%d\n", (int)getpid());
-    if (n > 0) log_raw(msg, (size_t)n);
+    char exe[256];
+    ssize_t elen = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (elen > 0) {
+        exe[elen] = '\0';
+        const char *base = strrchr(exe, '/');
+        base = base ? (base + 1) : exe;
+        if (strcmp(base, "jmcs") == 0 || strcmp(base, "jmcs.real") == 0) {
+            g_is_jmcs = 1;
+            unsetenv("LD_PRELOAD");
+        }
+    }
+    if (g_is_jmcs) {
+        char msg[96];
+        int n = snprintf(msg, sizeof(msg), "[cp_p2] loaded pid=%d\n", (int)getpid());
+        if (n > 0) log_raw(msg, (size_t)n);
+    }
 }
 
 int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
     resolve_syms();
     int cfd = real_accept(sockfd, addr, addrlen);
+    if (!g_is_jmcs) return cfd;
     if (cfd >= 0 && cfd < 1024) {
         struct sockaddr_storage ss;
         socklen_t sl = sizeof(ss);
@@ -950,7 +961,7 @@ int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
 
 int close(int fd) {
     resolve_syms();
-    if (fd >= 0 && fd < 1024) {
+    if (g_is_jmcs && fd >= 0 && fd < 1024) {
         int was_tracked = 0;
         pthread_mutex_lock(&g_lock);
         was_tracked = g_tracked_fd[fd];
@@ -964,6 +975,10 @@ int close(int fd) {
         if (was_tracked && fd == g_active_ctrl_fd) {
             g_active_ctrl_fd = -1;
             g_stream111_gen++;
+            g_s111_id_ready = 0;
+            g_s111_stream_id = 0;
+            g_master_ready = 0;
+            g_master_len = 0;
             pthread_mutex_lock(&g_viewer_lock);
             if (g_mc_fd >= 0) { real_close(g_mc_fd); g_mc_fd = -1; }
             if (g_viewer_fd >= 0) { real_close(g_viewer_fd); g_viewer_fd = -1; }
@@ -980,7 +995,7 @@ int close(int fd) {
 ssize_t recv(int sockfd, void *buf, size_t len, int flags) {
     resolve_syms();
     ssize_t r = real_recv(sockfd, buf, len, flags);
-    if (r > 0 && sockfd >= 0 && sockfd < 1024 && g_tracked_fd[sockfd]) {
+    if (g_is_jmcs && r > 0 && sockfd >= 0 && sockfd < 1024 && g_tracked_fd[sockfd]) {
         handle_rx(sockfd, "RECV", (const uint8_t *)buf, (size_t)r);
     }
     return r;
@@ -989,7 +1004,7 @@ ssize_t recv(int sockfd, void *buf, size_t len, int flags) {
 ssize_t read(int fd, void *buf, size_t count) {
     resolve_syms();
     ssize_t r = real_read(fd, buf, count);
-    if (r > 0 && fd >= 0 && fd < 1024 && g_tracked_fd[fd]) {
+    if (g_is_jmcs && r > 0 && fd >= 0 && fd < 1024 && g_tracked_fd[fd]) {
         handle_rx(fd, "READ", (const uint8_t *)buf, (size_t)r);
     }
     return r;
@@ -997,7 +1012,7 @@ ssize_t read(int fd, void *buf, size_t count) {
 
 ssize_t send(int sockfd, const void *buf, size_t len, int flags) {
     resolve_syms();
-    if (len > 0 && sockfd >= 0 && sockfd < 1024 && g_tracked_fd[sockfd]) {
+    if (g_is_jmcs && len > 0 && sockfd >= 0 && sockfd < 1024 && g_tracked_fd[sockfd]) {
         ssize_t ovr = handle_tx_override(sockfd, "SEND", (const uint8_t *)buf, len, 1, flags);
         if (ovr >= 0) return ovr;
     }
@@ -1006,7 +1021,7 @@ ssize_t send(int sockfd, const void *buf, size_t len, int flags) {
 
 ssize_t write(int fd, const void *buf, size_t count) {
     resolve_syms();
-    if (count > 0 && fd >= 0 && fd < 1024 && g_tracked_fd[fd]) {
+    if (g_is_jmcs && count > 0 && fd >= 0 && fd < 1024 && g_tracked_fd[fd]) {
         ssize_t ovr = handle_tx_override(fd, "WRITE", (const uint8_t *)buf, count, 0, 0);
         if (ovr >= 0) return ovr;
     }
@@ -1015,7 +1030,7 @@ ssize_t write(int fd, const void *buf, size_t count) {
 
 ssize_t writev(int fd, const struct iovec *iov, int iovcnt) {
     resolve_syms();
-    if (iovcnt > 0 && fd >= 0 && fd < 1024 && g_tracked_fd[fd]) {
+    if (g_is_jmcs && iovcnt > 0 && fd >= 0 && fd < 1024 && g_tracked_fd[fd]) {
         size_t total = 0;
         for (int i = 0; i < iovcnt; i++) total += iov[i].iov_len;
         if (total > 0 && total < 20480) {

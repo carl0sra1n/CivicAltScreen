@@ -23,8 +23,8 @@ import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
-import android.widget.AbsoluteLayout;
 import dalvik.system.DexClassLoader;
 import de.robv.android.xposed.IXposedHookZygoteInit;
 import de.robv.android.xposed.XC_MethodHook;
@@ -33,6 +33,7 @@ import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.Properties;
@@ -50,7 +51,10 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
     private static final int PANEL_Y = 20;
 
     private boolean registered = false;
-    private static volatile AbsoluteLayout currentContainer = null;
+    private static volatile ViewGroup currentContainer = null;
+    private static volatile View meterViewRef = null;
+    private static volatile Object mainScreenControlRef = null;
+    private static volatile int lastContentId = COMPASS_SCREEN;
     private static volatile Context appContext = null;
     private static volatile boolean pollerStarted = false;
     private static volatile boolean stream111Active = false;
@@ -94,30 +98,73 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
         NowPlayingTracker.installDisplayHooks(context, loader);
         logFile("externaldisplay attached");
         try {
-            Class<?> controller = loader.loadClass(SCREEN_CONTROLLER);
-            Method showScreen = controller.getDeclaredMethod("showMainScreenCommon", int.class);
+            final Class<?> controller = loader.loadClass(SCREEN_CONTROLLER);
             final Method getView = controller.getDeclaredMethod("getMainScreenView", int.class);
             getView.setAccessible(true);
-            XposedBridge.hookMethod(showScreen, new XC_MethodHook() {
+            XC_MethodHook screenHook = new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam hook) throws Throwable {
                     if (hook.hasThrowable()) return;
                     int screenId = (Integer) hook.args[0];
                     if (screenId != COMPASS_SCREEN && screenId != TURN_BY_TURN_SCREEN) return;
                     Object res = getView.invoke(hook.thisObject, screenId);
-                    if (res instanceof AbsoluteLayout) {
-                        AbsoluteLayout container = (AbsoluteLayout) res;
+                    if (res instanceof ViewGroup) {
+                        ViewGroup container = (ViewGroup) res;
                         hideContainerChildren(container);
                         currentContainer = container;
                         ensurePersistentOverlay(container);
                         ensurePoller();
                     }
                 }
-            });
+            };
+            for (Constructor<?> ctor : controller.getDeclaredConstructors()) {
+                ctor.setAccessible(true);
+                XposedBridge.hookMethod(ctor, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam hook) {
+                        if (hook.hasThrowable() || hook.thisObject == null) return;
+                        mainScreenControlRef = hook.thisObject;
+                        final Object ctrl = hook.thisObject;
+                        final Handler h = new Handler(Looper.getMainLooper());
+                        h.postDelayed(new Runnable() {
+                            int tries = 0;
+                            @Override public void run() {
+                                if (currentContainer != null || tries++ > 120) return;
+                                try {
+                                    Object res = getView.invoke(ctrl, COMPASS_SCREEN);
+                                    if (res instanceof ViewGroup) {
+                                        ViewGroup container = (ViewGroup) res;
+                                        hideContainerChildren(container);
+                                        currentContainer = container;
+                                        ensurePersistentOverlay(container);
+                                        ensurePoller();
+                                        return;
+                                    }
+                                } catch (Throwable ignored) {}
+                                h.postDelayed(this, 500);
+                            }
+                        }, 500);
+                    }
+                });
+            }
+            for (Method m : controller.getDeclaredMethods()) {
+                if ("showMainScreenCommon".equals(m.getName()) || "showMainScreen".equals(m.getName())) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length == 1 && pts[0] == int.class) {
+                        m.setAccessible(true);
+                        XposedBridge.hookMethod(m, screenHook);
+                    }
+                }
+            }
             registered = true;
             logFile("hooked MainScreenControl");
             hookSuppressTrackPopup(loader);
+            hookDestroyCompass(loader);
+            hookHondaHackMeter();
+            hookContentIdTracker(loader);
             hookSteeringMenu(loader);
+            ensurePersistentOverlay(null);
+            ensurePoller();
         } catch (Throwable t) {
             logFile("hook ERR: " + t);
         }
@@ -193,35 +240,141 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
     }
 
     private static boolean isNavPageVisible() {
-        AbsoluteLayout c = currentContainer;
-        return c != null && c.isShown();
+        ViewGroup c = currentContainer;
+        if (c != null) return c.isShown();
+        return lastContentId == COMPASS_SCREEN || lastContentId == TURN_BY_TURN_SCREEN;
+    }
+
+    private static void hookContentIdTracker(ClassLoader loader) {
+        try {
+            Class<?> listener = loader.loadClass(
+                    DISPLAY_PACKAGE + ".ExternalDisplayOutService$StrgSwStatusApServiceListener");
+            for (Method m : listener.getDeclaredMethods()) {
+                if ("onNotifyStrgSwStatus".equals(m.getName())) {
+                    m.setAccessible(true);
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            if (param.args == null || param.args.length == 0 || param.args[0] == null) return;
+                            try {
+                                Method getCid = param.args[0].getClass().getMethod("getContentId");
+                                Object res = getCid.invoke(param.args[0]);
+                                if (res instanceof Integer) {
+                                    lastContentId = (Integer) res;
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void hookDestroyCompass(ClassLoader loader) {
+        String[] tbtClasses = {
+                DISPLAY_PACKAGE + ".contents.turnbyturn.ContentsTurnByTurnBase",
+                DISPLAY_PACKAGE + ".contents.turnbyturn.ContentsTurnByTurnNormal"
+        };
+        String[] compassMethods = {
+                "createCompass",
+                "createCompassView",
+                "createEntUnAreaOnConpassTurnByTurnView"
+        };
+        XC_MethodHook hideHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(final MethodHookParam param) {
+                Object res = param.getResult();
+                if (res instanceof View) {
+                    hideViewTree((View) res);
+                }
+                if (currentContainer == null && param.thisObject != null) {
+                    final Object owner = param.thisObject;
+                    new Handler(Looper.getMainLooper()).post(new Runnable() {
+                        @Override public void run() {
+                            if (currentContainer != null) return;
+                            try {
+                                Object ctrl = mainScreenControlRef;
+                                if (ctrl == null) {
+                                    Method getCtrl = null;
+                                    for (Class<?> c = owner.getClass(); c != null && getCtrl == null; c = c.getSuperclass()) {
+                                        try {
+                                            getCtrl = c.getDeclaredMethod("getMainScreenControl");
+                                        } catch (NoSuchMethodException ignored) {}
+                                    }
+                                    if (getCtrl != null) {
+                                        getCtrl.setAccessible(true);
+                                        ctrl = getCtrl.invoke(owner);
+                                    }
+                                }
+                                if (ctrl != null) {
+                                    Method getView = ctrl.getClass().getDeclaredMethod("getMainScreenView", int.class);
+                                    getView.setAccessible(true);
+                                    Object v = getView.invoke(ctrl, COMPASS_SCREEN);
+                                    if (v instanceof ViewGroup) {
+                                        ViewGroup container = (ViewGroup) v;
+                                        hideContainerChildren(container);
+                                        currentContainer = container;
+                                        ensurePersistentOverlay(container);
+                                        ensurePoller();
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+                }
+                if (currentContainer != null) {
+                    hideContainerChildren(currentContainer);
+                }
+            }
+        };
+        for (String clsName : tbtClasses) {
+            try {
+                Class<?> cls = loader.loadClass(clsName);
+                for (Method m : cls.getDeclaredMethods()) {
+                    for (String mName : compassMethods) {
+                        if (m.getName().equals(mName)) {
+                            XposedBridge.hookMethod(m, hideHook);
+                            break;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static void hookSuppressTrackPopup(ClassLoader loader) {
         try {
             Class<?> fbData = loader.loadClass("com.mitsubishielectric.ada.appservice.externaldisplay.StrgFeedbackData");
+            final Method getFbType = fbData.getMethod("getRequestFbType");
             Class<?> i2d = loader.loadClass(DISPLAY_PACKAGE + ".interfaces.Interface2Display");
             Method m = i2d.getDeclaredMethod("requestStrgSwEventFb", fbData);
             XposedBridge.hookMethod(m, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (isNavPageVisible()) {
-                        param.setResult(Boolean.FALSE);
-                    }
+                    if (!isNavPageVisible() || param.args[0] == null) return;
+                    try {
+                        Object fbType = getFbType.invoke(param.args[0]);
+                        if (fbType instanceof Integer && ((Integer) fbType) == 6) {
+                            param.setResult(Boolean.FALSE);
+                        }
+                    } catch (Throwable ignored) {}
                 }
             });
         } catch (Throwable ignored) {}
         try {
             Class<?> acm = loader.loadClass(DISPLAY_PACKAGE + ".contents.audio.AudioContentsManager");
-            Method m = acm.getDeclaredMethod("requestStrgSwEventFb");
-            XposedBridge.hookMethod(m, new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    if (isNavPageVisible()) {
-                        param.setResult(Boolean.FALSE);
-                    }
+            for (Method m : acm.getDeclaredMethods()) {
+                if ("dispCurrentTrack".equals(m.getName())) {
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (isNavPageVisible()) {
+                                param.setResult(null);
+                            }
+                        }
+                    });
                 }
-            });
+            }
         } catch (Throwable ignored) {}
         String[] audioClasses = {
                 DISPLAY_PACKAGE + ".contents.audio.ContentsAudio",
@@ -243,29 +396,103 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
         }
     }
 
-    private static void hideContainerChildren(AbsoluteLayout container) {
-        if (container == null) return;
-        for (int i = 0; i < container.getChildCount(); i++) {
-            View child = container.getChildAt(i);
-            if (child != null && child.getVisibility() != View.INVISIBLE) {
-                child.setVisibility(View.INVISIBLE);
+    private static void hideViewTree(View v) {
+        if (v == null) return;
+        if (v.getBackground() != null) {
+            v.setBackgroundDrawable(null);
+        }
+        if (v.getVisibility() != View.GONE) {
+            v.setVisibility(View.GONE);
+        }
+        if (v.getAlpha() != 0f) {
+            v.setAlpha(0f);
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup vg = (android.view.ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                hideViewTree(vg.getChildAt(i));
             }
         }
     }
 
-    private static synchronized void ensurePersistentOverlay(final AbsoluteLayout target) {
-        if (persistentOverlay != null || target == null) return;
+    private static boolean hasResourceName(View v, String targetName) {
+        if (v == null) return false;
+        int id = v.getId();
+        if (id != View.NO_ID) {
+            try {
+                if (targetName.equals(v.getResources().getResourceEntryName(id))) {
+                    return true;
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                if (hasResourceName(vg.getChildAt(i), targetName)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void hookHondaHackMeter() {
+        try {
+            Method addView = ViewGroup.class.getDeclaredMethod(
+                    "addView", View.class, int.class, ViewGroup.LayoutParams.class);
+            XposedBridge.hookMethod(addView, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.hasThrowable() || !(param.args[0] instanceof View)) return;
+                    View added = (View) param.args[0];
+                    if (!hasResourceName(added, "navi_layout")) return;
+                    meterViewRef = added;
+                    hideViewTree(added);
+                    if (currentContainer == null && param.thisObject instanceof ViewGroup) {
+                        ViewGroup container = (ViewGroup) param.thisObject;
+                        currentContainer = container;
+                        ensurePersistentOverlay(container);
+                        ensurePoller();
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private static void hideContainerChildren(ViewGroup container) {
+        if (container == null) return;
+        if (container.getBackground() != null) {
+            container.setBackgroundDrawable(null);
+        }
+        for (int i = 0; i < container.getChildCount(); i++) {
+            hideViewTree(container.getChildAt(i));
+        }
+        if (meterViewRef != null) {
+            hideViewTree(meterViewRef);
+        }
+    }
+
+    private static synchronized void ensurePersistentOverlay(final ViewGroup target) {
+        if (persistentOverlay != null) return;
+        final Context baseCtx = (target != null) ? target.getContext() : appContext;
+        if (baseCtx == null) return;
         final Handler mainHandler = new Handler(Looper.getMainLooper());
         mainHandler.post(new Runnable() {
             @Override public void run() {
                 if (persistentOverlay != null) return;
                 try {
-                    target.getLocationOnScreen(persistentBaseLoc);
-                    DisplayManager dm = (DisplayManager) target.getContext().getSystemService(Context.DISPLAY_SERVICE);
+                    if (target != null) {
+                        target.getLocationOnScreen(persistentBaseLoc);
+                    }
+                    DisplayManager dm = (DisplayManager) baseCtx.getSystemService(Context.DISPLAY_SERVICE);
                     Display d1 = dm.getDisplay(1);
-                    Context d1Ctx = (d1 != null) ? target.getContext().createDisplayContext(d1) : target.getContext();
+                    if (d1 == null) {
+                        mainHandler.postDelayed(this, 500);
+                        return;
+                    }
+                    Context d1Ctx = baseCtx.createDisplayContext(d1);
                     WindowManager w = (WindowManager) d1Ctx.getSystemService(Context.WINDOW_SERVICE);
-                    int initX = target.isShown() ? persistentBaseLoc[0] : -2000;
+                    int initX = isNavPageVisible() ? persistentBaseLoc[0] : -2000;
                     int baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                             | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
@@ -284,13 +511,25 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                     logFile("mounted persistent default overlay on Display 1");
 
                     mainHandler.post(new Runnable() {
-                        boolean lastShown = target.isShown();
+                        boolean lastShown = isNavPageVisible();
                         @Override public void run() {
-                            AbsoluteLayout c = currentContainer;
-                            boolean nowShown = (c != null && c.isShown());
+                            ViewGroup c = currentContainer;
+                            if (c != null && c.isShown()) {
+                                hideContainerChildren(c);
+                            }
+                            boolean nowShown = isNavPageVisible();
                             if (nowShown != lastShown && persistentOverlay != null && persistentWm != null) {
                                 lastShown = nowShown;
-                                persistentOverlayLp.x = nowShown ? persistentBaseLoc[0] : -2000;
+                                if (nowShown) {
+                                    if (c != null) {
+                                        c.getLocationOnScreen(persistentBaseLoc);
+                                    }
+                                    persistentOverlayLp.x = persistentBaseLoc[0];
+                                    persistentOverlayLp.y = persistentBaseLoc[1] + PANEL_Y;
+                                    persistentOverlay.invalidate();
+                                } else {
+                                    persistentOverlayLp.x = -2000;
+                                }
                                 try {
                                     persistentWm.updateViewLayout(persistentOverlay, persistentOverlayLp);
                                 } catch (Throwable ignored) {}
@@ -316,8 +555,7 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
     private static void pollerLoop() {
         final Handler mainHandler = new Handler(Looper.getMainLooper());
         for (;;) {
-            AbsoluteLayout container = currentContainer;
-            if (container == null) {
+            if (currentContainer == null && appContext == null) {
                 try { Thread.sleep(500); } catch (InterruptedException ignored) { break; }
                 continue;
             }
@@ -350,8 +588,9 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                 final int[] mapRect = readMapRect();
                 final int mapX = mapRect[0];
                 final int mapW = mapRect[1];
-                final AbsoluteLayout target = currentContainer;
-                if (target == null) throw new RuntimeException("no container");
+                final ViewGroup target = currentContainer;
+                final Context baseCtx = (target != null) ? target.getContext() : appContext;
+                if (baseCtx == null) throw new RuntimeException("no context");
                 final Cluster111View[] svRef = new Cluster111View[1];
                 final WindowManager[] wmRef = new WindowManager[1];
                 final WindowManager.LayoutParams[] svLpRef = new WindowManager.LayoutParams[1];
@@ -361,13 +600,15 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                 mainHandler.post(new Runnable() {
                     @Override public void run() {
                         try {
-                            target.getLocationOnScreen(baseLoc);
-                            DisplayManager dm = (DisplayManager) target.getContext().getSystemService(Context.DISPLAY_SERVICE);
+                            if (target != null) {
+                                target.getLocationOnScreen(baseLoc);
+                            }
+                            DisplayManager dm = (DisplayManager) baseCtx.getSystemService(Context.DISPLAY_SERVICE);
                             Display d1 = dm.getDisplay(1);
-                            Context d1Ctx = (d1 != null) ? target.getContext().createDisplayContext(d1) : target.getContext();
+                            Context d1Ctx = (d1 != null) ? baseCtx.createDisplayContext(d1) : baseCtx;
                             WindowManager w = (WindowManager) d1Ctx.getSystemService(Context.WINDOW_SERVICE);
 
-                            boolean shown = target.isShown();
+                            boolean shown = isNavPageVisible();
                             int initMapX = shown ? (baseLoc[0] + mapX) : -2000;
                             int baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                                     | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -407,14 +648,17 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                 final Cluster111View svFinal = sv;
                 final WindowManager.LayoutParams svLpFinal = svLpRef[0];
                 mainHandler.post(new Runnable() {
-                    boolean lastShown = target.isShown();
+                    boolean lastShown = isNavPageVisible();
                     @Override public void run() {
                         if (!visLoop[0]) return;
-                        AbsoluteLayout c = currentContainer;
-                        boolean nowShown = (c != null && c.isShown());
+                        boolean nowShown = isNavPageVisible();
                         if (nowShown != lastShown) {
                             lastShown = nowShown;
+                            if (nowShown && currentContainer != null) {
+                                currentContainer.getLocationOnScreen(baseLoc);
+                            }
                             svLpFinal.x = nowShown ? (baseLoc[0] + mapX) : -2000;
+                            svLpFinal.y = baseLoc[1] + PANEL_Y;
                             try {
                                 wFinal.updateViewLayout(svFinal, svLpFinal);
                             } catch (Throwable ignored) {}
@@ -429,7 +673,6 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                 codec.configure(fmt, surface, null, 0);
                 codec.start();
                 stream111Active = true;
-                NowPlayingTracker.setStreamActive(true);
                 logFile("MediaCodec started on Display 1 (" + mapW + "x" + PANEL_HEIGHT + " @ x=" + mapX + ")");
 
                 ByteBuffer[] inBufs = codec.getInputBuffers();
@@ -445,7 +688,8 @@ public final class Cluster111Hook implements IXposedHookZygoteInit {
                                 while (outIdx >= 0) {
                                     codec.releaseOutputBuffer(outIdx, true);
                                     outCount++;
-                                    if (outCount == 1 || outCount % 60 == 0) {
+                                    if (outCount == 1) {
+                                        NowPlayingTracker.setStreamActive(true);
                                         logFile("Display 1 rendered frame #" + outCount);
                                     }
                                     outIdx = codec.dequeueOutputBuffer(info, 0);

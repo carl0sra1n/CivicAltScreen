@@ -60,6 +60,7 @@ public final class NowPlayingTracker {
     private static volatile boolean playing = false;
     private static volatile boolean isCarPlay = false;
     private static volatile boolean streamActive = false;
+    private static volatile int currentSource = -1;
     private static volatile String sourceLabel = "Audio";
     private static volatile Bitmap artwork = null;
     private static volatile View overlayView = null;
@@ -73,9 +74,24 @@ public final class NowPlayingTracker {
         overlayView = v;
     }
 
+    private static void clearMetadata() {
+        title = "";
+        artist = "";
+        positionSec = 0;
+        durationSec = 0;
+        playing = false;
+        carPlayTimingActive = false;
+        artwork = null;
+    }
+
     public static void setStreamActive(boolean active) {
         if (streamActive != active) {
             streamActive = active;
+            if (!active && isCarPlay) {
+                clearMetadata();
+                isCarPlay = false;
+                sourceLabel = "Audio";
+            }
             notifyOverlay();
         }
     }
@@ -183,7 +199,12 @@ public final class NowPlayingTracker {
                             playing = (st == 1 || st == 2);
                         }
                         if (src >= 0) {
+                            if (currentSource != -1 && src != currentSource) {
+                                clearMetadata();
+                            }
+                            currentSource = src;
                             isCarPlay = (src == CARPLAY_SOURCE);
+                            sourceLabel = mapSourceName(src);
                             if (!isCarPlay) carPlayTimingActive = false;
                             fetchArtworkAsync(src);
                         }
@@ -266,6 +287,10 @@ public final class NowPlayingTracker {
         if (payload == null) return;
         String cls = payload.getClass().getSimpleName();
         if (source >= 0) {
+            if (currentSource != -1 && source != currentSource) {
+                clearMetadata();
+            }
+            currentSource = source;
             isCarPlay = (source == CARPLAY_SOURCE);
             sourceLabel = mapSourceName(source);
             if (!isCarPlay) carPlayTimingActive = false;
@@ -350,8 +375,10 @@ public final class NowPlayingTracker {
                     Object bmp = getArtWork.invoke(ifAudio, source, null);
                     if (bmp instanceof Bitmap && !((Bitmap) bmp).isRecycled()) {
                         artwork = (Bitmap) bmp;
-                        notifyOverlay();
+                    } else {
+                        artwork = null;
                     }
+                    notifyOverlay();
                 } catch (Throwable ignored) {}
             }
         }, "Cluster111Art").start();
